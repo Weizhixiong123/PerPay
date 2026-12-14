@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { describe, it } from "node:test";
 
-import { RuntimeController } from "../src/runtime/controller.ts";
+import { RuntimeController, ledgerCollectionReady } from "../src/runtime/controller.ts";
 import { parseProviderKeys, type InstanceRuntimeSettingsSnapshot, type RuntimeSettingsSnapshot } from "../src/settings/model.ts";
 import { LedgerIngestScheduler } from "../src/ledger/scheduler.ts";
 import { ReconciliationScheduler } from "../src/reconciliation/scheduler.ts";
@@ -400,4 +400,31 @@ it("gates manual scans on the active runtime and invalidates requests on transit
     assert.equal(runtime.ledgerManualScan().request?.state, "FAILED");
     assert.throws(() => runtime.requestLedgerScan());
   } finally { await runtime.stop(); }
+});
+
+describe("on-demand collection readiness", () => {
+  const scheduled = { maximumSuccessAgeMilliseconds: 120_000, scanMode: "SCHEDULED" };
+  const onDemand = { maximumSuccessAgeMilliseconds: 120_000, scanMode: "ON_DEMAND" };
+  const now = 10_000_000;
+  const health = (lastSuccessAt: number | null, lastErrorCode: string | null = null, state = "healthy") =>
+    ({ state: state as "healthy", lastSuccessAt, lastErrorCode });
+
+  it("keeps an idle on-demand account ready while scheduled mode still requires freshness", () => {
+    const idle = health(now - 6 * 60 * 60 * 1_000);
+    assert.equal(ledgerCollectionReady(idle, now, scheduled), false);
+    assert.equal(ledgerCollectionReady(idle, now, onDemand), true);
+    assert.equal(ledgerCollectionReady(health(now - 60_000), now, scheduled), true);
+  });
+
+  it("tolerates catch-up and throttling on demand but still blocks real faults", () => {
+    for (const code of ["normal_continuation", "request_budget_exhausted", "compensation_continuation", "remote_rate_limited"]) {
+      assert.equal(ledgerCollectionReady(health(now - 1_000, code, "degraded"), now, onDemand), true, code);
+    }
+    for (const code of ["remote_authentication_failed", "remote_authorization_failed", "response_signature_invalid", "scan_schedule_unavailable"]) {
+      assert.equal(ledgerCollectionReady(health(now - 1_000, code, "degraded"), now, onDemand), false, code);
+    }
+    assert.equal(ledgerCollectionReady(health(null), now, onDemand), false);
+    assert.equal(ledgerCollectionReady(health(now - 1_000, null, "stopped"), now, onDemand), false);
+    assert.equal(ledgerCollectionReady(health(now - 1_000, "remote_rate_limited"), now, scheduled), false);
+  });
 });

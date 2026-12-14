@@ -7,3 +7,9 @@ export const PROVIDER_TIMING_DEFAULTS = Object.freeze({
   activeScanIntervalSeconds: 8,
   maximumSuccessAgeSeconds: 120,
 });
+// On-demand collection: retries after the customer reports a payment.
+export const CHECKOUT_VERIFICATION_DEFAULTS = Object.freeze({
+  retryIntervalSeconds: 15,
+  maximumRetries: 3,
+});
+export type ProviderScanMode = "SCHEDULED" | "ON_DEMAND";

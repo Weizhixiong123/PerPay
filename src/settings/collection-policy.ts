@@ -24,8 +24,18 @@ export function validateCollectionPolicy(input: {
   if (input.safety_lag_seconds > input.maximum_success_age_seconds) context.addIssue({ code: "custom", path: ["safety_lag_seconds"], message: "查账延迟不能超过查账有效时限。" });
 }
 
+/** Collection mode and checkout retries. Optional on input so older clients keep the saved values. */
+export const collectionModeFields = {
+  scan_mode: z.enum(["scheduled", "on_demand"]),
+  checkout_retry_interval_seconds: z.number().int().min(5).max(300),
+  checkout_max_retries: z.number().int().min(0).max(10),
+};
+
 export const collectionPolicyInputSchema = z.object({
   revision: z.number().int().nonnegative(),
   ...collectionPolicyFields,
+  scan_mode: collectionModeFields.scan_mode.optional(),
+  checkout_retry_interval_seconds: collectionModeFields.checkout_retry_interval_seconds.optional(),
+  checkout_max_retries: collectionModeFields.checkout_max_retries.optional(),
 }).strict().superRefine(validateCollectionPolicy);
 export type CollectionPolicyInput = z.infer<typeof collectionPolicyInputSchema>;

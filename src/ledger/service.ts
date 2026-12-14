@@ -31,6 +31,18 @@ const COMPENSATION_1D_INTERVAL_MILLISECONDS = 24 * 60 * 60 * 1000;
 const COMPENSATION_10M_LOOKBACK_MILLISECONDS = 10 * 60 * 1000;
 const COMPENSATION_1H_LOOKBACK_MILLISECONDS = 6 * 60 * 60 * 1000;
 const COMPENSATION_1D_LOOKBACK_MILLISECONDS = 7 * 24 * 60 * 60 * 1000;
+// On-demand: the 10-minute sweep runs at most once per lookback (still contiguous),
+// and a sweep starts only once the normal tail is settled, right after a normal scan.
+const ON_DEMAND_COMPENSATION_10M_INTERVAL_MILLISECONDS = COMPENSATION_10M_LOOKBACK_MILLISECONDS;
+const ON_DEMAND_SETTLED_NORMAL_GAP_MILLISECONDS = 30 * 1000;
+/**
+ * On demand, a customer's payment check reads up to two seconds ago instead of
+ * the full safety lag, so a payment made just before the click is found by the
+ * first scan. A record not yet visible is not lost: every later normal scan
+ * re-reads the overlap before the cursor end.
+ */
+export const CHECKOUT_SAFETY_LAG_MILLISECONDS = 2 * 1000;
+export const CHECKOUT_SCAN_REASON = "checkout_check";
 
 /** Keeps ordinary scans bounded when a short poll interval is configured. */
 export function normalLedgerOverlapMilliseconds(scanIntervalMilliseconds: number): number {
@@ -57,6 +69,8 @@ export interface LedgerIngestServiceOptions {
   readonly maxRequestsPerRun?: number;
   readonly initialWindowStartMilliseconds?: number;
   readonly clock?: () => number;
+  /** Normal scans first; due compensation follows as a continuation, at reduced frequency. */
+  readonly onDemand?: boolean;
 }
 
 export interface LedgerScanResult {
@@ -98,6 +112,7 @@ export class LedgerIngestService {
   readonly #maxRequestsPerRun: number;
   readonly #initialWindowStartMilliseconds: number | undefined;
   readonly #clock: () => number;
+  readonly #onDemand: boolean;
   #inFlight: Promise<LedgerScanResult> | null = null;
   #abortController: AbortController | null = null;
 
@@ -114,6 +129,7 @@ export class LedgerIngestService {
     this.#maxRequestsPerRun = options.maxRequestsPerRun ?? DEFAULT_MAX_REQUESTS_PER_RUN;
     this.#initialWindowStartMilliseconds = options.initialWindowStartMilliseconds;
     this.#clock = options.clock ?? (() => Date.now());
+    this.#onDemand = options.onDemand ?? false;
     if (!Number.isSafeInteger(this.#pageSize) || this.#pageSize < 1 || this.#pageSize > 2_000) {
       throw new RangeError("ledger scanner page size is invalid");
     }
@@ -147,6 +163,19 @@ export class LedgerIngestService {
     ) {
       throw new RangeError("ledger scanner initial window start is invalid");
     }
+  }
+
+  /** On demand, a sweep deferred behind the customer's normal scan continues immediately after it. */
+  #compensationDueAfterNormal(
+    normalCursor: LedgerCursor,
+    compensationCursor: LedgerCursor | null,
+    now: number,
+    scanIntervalMilliseconds: number,
+  ): boolean {
+    const next = chooseWindow(normalCursor, compensationCursor, now, this.#windowMilliseconds,
+      this.#safetyLagMilliseconds, scanIntervalMilliseconds, this.#initialWindowStartMilliseconds,
+      this.#store.getCompensationState(this.#providerAccountKey), true);
+    return next !== null && next.scanKind !== "NORMAL";
   }
 
   /** Repeated scheduler ticks share one provider scan rather than overlap. */
@@ -197,6 +226,9 @@ export class LedgerIngestService {
         };
       }
     }
+    const safetyLagMilliseconds = this.#onDemand && reason === CHECKOUT_SCAN_REASON
+      ? Math.min(this.#safetyLagMilliseconds, CHECKOUT_SAFETY_LAG_MILLISECONDS)
+      : this.#safetyLagMilliseconds;
     const scanIntervalMilliseconds = this.#getScanIntervalMilliseconds?.() ?? this.#scanIntervalMilliseconds;
     if (!Number.isSafeInteger(scanIntervalMilliseconds) || scanIntervalMilliseconds < 1_000 || scanIntervalMilliseconds > 3_600_000) {
       throw new RangeError("ledger scanner interval is invalid");
@@ -209,10 +241,11 @@ export class LedgerIngestService {
       compensationCursor,
       now,
       this.#windowMilliseconds,
-      this.#safetyLagMilliseconds,
+      safetyLagMilliseconds,
       scanIntervalMilliseconds,
       this.#initialWindowStartMilliseconds,
       compensationState,
+      this.#onDemand,
     );
     if (selected === null) {
       return emptyResult("SKIPPED", reason);
@@ -332,17 +365,22 @@ export class LedgerIngestService {
         if (recorded.rootCompleted) {
           const completedAt = safeNow(this.#clock());
           const normalCursorAfter = this.#store.getCursor(this.#providerAccountKey, "NORMAL");
+          const compensationCursorAfter = this.#store.getCursor(this.#providerAccountKey, "COMPENSATION");
           const compensationPending = run.scanKind === "NORMAL" &&
-            this.#store.getCursor(this.#providerAccountKey, "COMPENSATION")?.complete === false;
+            (compensationCursorAfter?.complete === false ||
+              (this.#onDemand && normalCursorAfter !== null &&
+                this.#compensationDueAfterNormal(normalCursorAfter, compensationCursorAfter, completedAt, scanIntervalMilliseconds)));
           // Completing one bounded historical window is not fresh collection.
           // A normal scan targets the safe tail captured when this run started;
           // moving that target during the request would make finite latency chase
           // a perpetually newer tail. Compensation does not advance that cursor.
+          // On demand, a sweep that ends at the safe tail does not chase the few
+          // seconds the normal cursor trails by; the next demand scans them.
           const normalPending = normalCursorAfter !== null &&
             normalCursorBehind(
               normalCursorAfter,
               run.scanKind === "NORMAL" ? now : completedAt,
-              this.#safetyLagMilliseconds,
+              safetyLagMilliseconds + (this.#onDemand && run.scanKind !== "NORMAL" ? ON_DEMAND_SETTLED_NORMAL_GAP_MILLISECONDS : 0),
             );
           const continuationPending = compensationPending || normalPending;
           return {
@@ -537,6 +575,7 @@ function chooseWindow(
   scanIntervalMilliseconds: number,
   initialWindowStartMilliseconds?: number,
   compensationState: LedgerCompensationState | null = null,
+  onDemand = false,
 ): SelectedScanWindow | null {
   const endMilliseconds = now - safetyLagMilliseconds;
   if (!Number.isSafeInteger(endMilliseconds) || endMilliseconds <= 0) return null;
@@ -600,7 +639,7 @@ function chooseWindow(
     // tail that accumulated since the last normal completion first priority;
     // otherwise resume the durable compensation segment tree.
     const normalDue = previousEnd === null ||
-      endMilliseconds - previousEnd >= scanIntervalMilliseconds;
+      endMilliseconds - previousEnd >= (onDemand ? ON_DEMAND_SETTLED_NORMAL_GAP_MILLISECONDS : scanIntervalMilliseconds);
     const normalGetsTurn = normalDue &&
       (normalCursor?.updatedAt ?? 0) <= compensationCursor.updatedAt;
     if (!normalGetsTurn) {
@@ -622,7 +661,9 @@ function chooseWindow(
   const normalTailOnly = normalGap <= windowMilliseconds;
   const canCompensate = normalCursor !== null && anchor !== null &&
     compensationCursor?.complete !== false &&
-    (!normalAvailable || normalTailOnly);
+    (onDemand
+      ? !normalAvailable || normalGap < ON_DEMAND_SETTLED_NORMAL_GAP_MILLISECONDS
+      : !normalAvailable || normalTailOnly);
   if (canCompensate) {
     const baseline = normalCursor.lastCompletedAt ?? 0;
     const state = compensationState ?? {
@@ -632,8 +673,12 @@ function chooseWindow(
       next1dAt: baseline + COMPENSATION_1D_INTERVAL_MILLISECONDS,
       updatedAt: baseline,
     } satisfies LedgerCompensationState;
+    const dueAt = (candidate: typeof COMPENSATION_KINDS[number]): number =>
+      onDemand && candidate.kind === "COMPENSATION_10M"
+        ? state.next10mAt - COMPENSATION_10M_INTERVAL_MILLISECONDS + ON_DEMAND_COMPENSATION_10M_INTERVAL_MILLISECONDS
+        : state[candidate.dueKey];
     const due = COMPENSATION_KINDS.find((candidate) =>
-      now >= state[candidate.dueKey] && candidate.lookbackMilliseconds >= normalGap);
+      now >= dueAt(candidate) && candidate.lookbackMilliseconds >= normalGap);
     if (due) {
       const start = formatShanghai(Math.max(
         initialWindowStartMilliseconds ?? 0,

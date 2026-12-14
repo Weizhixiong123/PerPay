@@ -1,7 +1,7 @@
 import type { LedgerScanGate } from "./scan-gate.ts";
 import type { ActivityRecorder } from "../audit/activity.ts";
 import { currentAuditContext } from "../audit/context.ts";
-import { LedgerIngestService, type LedgerScanResult } from "./service.ts";
+import { CHECKOUT_SCAN_REASON, LedgerIngestService, type LedgerScanResult } from "./service.ts";
 
 export type LedgerSchedulerState =
   | "idle"
@@ -20,7 +20,20 @@ export interface LedgerSchedulerHealth {
   readonly consecutiveFailures: number;
 }
 
-type LedgerScheduleKind = "normal" | "continuation" | "retry" | "manual" | "storage";
+type LedgerScheduleKind = "normal" | "continuation" | "retry" | "manual" | "storage" | "idle";
+
+/**
+ * On-demand collection replaces the periodic wait. Scans run at startup, on
+ * explicit triggers (customer checks, operators), for continuations/retries,
+ * and once after each unpaid order's deadline so a payment made in the final
+ * seconds is still collected after the customer leaves.
+ */
+const ON_DEMAND_CONTINUATION_SPACING_MILLISECONDS = 5_000;
+
+export interface LedgerOnDemandPolicy {
+  /** Earliest order deadline scan needed after `coveredFrom`, or null when none is pending. */
+  nextDueAt(coveredFrom: number | null): number | null;
+}
 interface PendingSchedule {
   gate: LedgerScanGate;
   nextRunAt: number;
@@ -44,6 +57,8 @@ export interface LedgerIngestSchedulerOptions {
   readonly clearTimeout?: (timer: NodeJS.Timeout) => void;
   readonly onResult?: (result: LedgerScanResult, health: LedgerSchedulerHealth) => void;
   readonly onUnexpectedError?: (error: unknown, health: LedgerSchedulerHealth) => void;
+  /** When present, no periodic scan is scheduled; see LedgerOnDemandPolicy. */
+  readonly onDemand?: LedgerOnDemandPolicy | undefined;
 }
 
 /** One timer and one in-flight promise own all automatic and manual scans. */
@@ -79,6 +94,11 @@ export class LedgerIngestScheduler {
   #normalContinuationCode: "normal_continuation" | "request_budget_exhausted" | null = null;
   #consecutiveFailures = 0;
   #recordRecovery = false;
+  readonly #onDemand: LedgerOnDemandPolicy | undefined;
+  /** Start time of the last scan that reached the safe tail; later deadlines still need a scan. */
+  #lastCoveredAt: number | null = null;
+  /** A customer check delayed by the minimum interval keeps its reason (short safety lag). */
+  #deferredReason: string | null = null;
 
   // Keep the provider quiet after a failure. Transient failures use the
   // largest of the normal interval, exponential backoff, and the provider's
@@ -86,6 +106,7 @@ export class LedgerIngestScheduler {
   // credential or permission cannot cause a request every few seconds.
   static readonly #maximumRetryDelayMilliseconds = 24 * 60 * 60 * 1_000;
   static readonly #nonRetryableDelayMilliseconds = 15 * 60 * 1_000;
+  static readonly #rateLimitMaximumBackoffMilliseconds = 30 * 60 * 1_000;
 
   constructor(options: LedgerIngestSchedulerOptions) {
     this.#activity = options.activity;
@@ -109,7 +130,10 @@ export class LedgerIngestScheduler {
     this.#clearTimeout = options.clearTimeout ?? ((timer) => clearTimeout(timer));
     this.#onResult = options.onResult;
     this.#onUnexpectedError = options.onUnexpectedError;
+    this.#onDemand = options.onDemand;
   }
+
+  get onDemand(): boolean { return this.#onDemand !== undefined; }
 
   start(): void {
     if (this.#started) throw new Error("ledger scheduler is already started");
@@ -120,6 +144,10 @@ export class LedgerIngestScheduler {
 
   /** Order activity may change a normal wait, never a continuation or retry deadline. */
   refreshSchedule(): void {
+    if (this.#onDemand) {
+      this.#refreshOnDemandSchedule();
+      return;
+    }
     if (!this.#started || this.#stopped || this.#current || this.#scheduleKind !== "normal") return;
     const previousInterval = this.#scheduledIntervalMilliseconds;
     if (previousInterval === null || this.#nextRunAt === null) return;
@@ -130,6 +158,48 @@ export class LedgerIngestScheduler {
       ? Math.min(this.#nextRunAt, now + interval)
       : Math.max(now, (this.#lastCompletedAt ?? now) + interval);
     this.#scheduleAt(nextRunAt, interval, "normal");
+  }
+
+  #refreshOnDemandSchedule(): void {
+    if (!this.#started || this.#stopped || this.#current || this.#unpersistedSchedule !== null) return;
+    if (this.#scheduleKind !== "normal" && this.#scheduleKind !== "idle") return;
+    try {
+      const due = this.#onDemandDueAt();
+      if (due === null) {
+        if (this.#scheduleKind === "normal") this.#setIdle();
+        return;
+      }
+      const gate = this.#lastGate;
+      const nextRunAt = Math.max(due, gate === null || gate.continuation ? 0 : gate.completedAt + this.#minimumIntervalMilliseconds,
+        gate?.protectedUntil ?? 0);
+      if (this.#scheduleKind === "normal" && this.#nextRunAt === nextRunAt) return;
+      this.#scheduleAt(nextRunAt, this.#resolvedIntervalMilliseconds, "normal");
+    } catch (error) {
+      // A failed demand read leaves the current wait in place; the next scan re-evaluates it.
+      this.#notifyUnexpected(error);
+    }
+  }
+
+  #onDemandDueAt(): number | null {
+    const due = this.#onDemand!.nextDueAt(this.#lastCoveredAt);
+    if (due === null) return null;
+    if (!Number.isSafeInteger(due) || due < 0) throw new RangeError("on-demand ledger deadline is invalid");
+    return due;
+  }
+
+  /** A failed demand read falls back to the periodic interval instead of failing the schedule. */
+  #onDemandDueAtOrInterval(completedAt: number, interval: number): number | null {
+    try {
+      return this.#onDemandDueAt();
+    } catch (error) {
+      this.#notifyUnexpected(error);
+      return completedAt + interval;
+    }
+  }
+
+  #setIdle(): void {
+    this.#clearTimer();
+    this.#scheduleKind = "idle";
   }
 
   trigger(reason = "manual"): Promise<LedgerScanResult> {
@@ -163,12 +233,14 @@ export class LedgerIngestScheduler {
     const continuing = gate?.continuation ?? this.#scheduleKind === "continuation";
     const earliest = Math.max(protectedUntil, continuing ? 0 : completedAt === null ? 0 : completedAt + this.#minimumIntervalMilliseconds);
     if (this.#minimumIntervalMilliseconds > 0 && (earliest > now || (reason !== "scheduled" && this.#scheduleKind === "continuation" && this.#timer !== null))) {
+      if (reason === CHECKOUT_SCAN_REASON) this.#deferredReason = reason;
       if (this.#scheduleKind !== "continuation" || this.#timer === null) this.#scheduleAt(earliest, this.#readIntervalMilliseconds(), protectedUntil > now ? "retry" : "manual");
       return this.#waitForNextScan();
     }
     // A manual trigger is an explicit operator action. Cancel a pending
     // automatic timer so it cannot race the requested scan.
     if (reason !== "scheduled") this.#clearTimer();
+    this.#deferredReason = null;
     const attemptStartedAt = safeNow(this.#clock());
     this.#lastAttemptAt = attemptStartedAt;
     const previousState = this.#state;
@@ -189,6 +261,10 @@ export class LedgerIngestScheduler {
       : scan();
     const operation = execution
       .then((result) => {
+        if ((result.status === "COMPLETED" || result.status === "SKIPPED" || result.normalCompleted) && result.errorCode !== "scan_aborted") {
+          // COMPLETED compensation and SKIPPED runs also reached the safe tail captured at start.
+          this.#lastCoveredAt = attemptStartedAt;
+        }
         if (result.status === "SKIPPED" || result.errorCode === "scan_aborted") {
           this.#state = previousState;
         } else if (result.status === "COMPLETED" || result.status === "PARTIAL") {
@@ -360,6 +436,10 @@ export class LedgerIngestScheduler {
 
   #armSchedule(schedule: PendingSchedule): void {
     if (!this.#started || this.#stopped) return;
+    if (schedule.kind === "idle") {
+      this.#setIdle();
+      return;
+    }
     this.#scheduleAt(schedule.nextRunAt, schedule.interval, schedule.kind);
   }
 
@@ -404,7 +484,7 @@ export class LedgerIngestScheduler {
       this.#nextRunAt = null;
       this.#scheduledIntervalMilliseconds = null;
       this.#scheduleKind = null;
-      if (kind === "normal") {
+      if (kind === "normal" && !this.#onDemand) {
         const currentInterval = this.#readIntervalMilliseconds();
         const now = safeNow(this.#clock());
         const dueAt = (this.#lastCompletedAt ?? now) + currentInterval;
@@ -414,7 +494,7 @@ export class LedgerIngestScheduler {
           return;
         }
       }
-      void this.trigger("scheduled").catch(() => undefined);
+      void this.trigger(this.#deferredReason ?? "scheduled").catch(() => undefined);
     }, Math.max(0, nextRunAt - safeNow(this.#clock())));
     this.#timer = timer;
     timer.unref?.();
@@ -433,11 +513,12 @@ export class LedgerIngestScheduler {
         ? this.#lastCompletedAt + Math.min(LedgerIngestScheduler.#maximumRetryDelayMilliseconds, retryAfter * 1000)
         : 0;
       const protectedUntil = Math.max(previous?.protectedUntil ?? 0, providerDeadline);
-      const normalDeadline = this.#lastCompletedAt + interval;
+      const normalDeadline = this.#onDemand ? this.#onDemandDueAtOrInterval(this.#lastCompletedAt, interval) : this.#lastCompletedAt + interval;
+      const retry = protectedUntil > this.#lastCompletedAt && (normalDeadline === null || protectedUntil > normalDeadline);
       this.#recordSchedule({
         gate: { completedAt: this.#lastCompletedAt, protectedUntil, continuation: false },
-        nextRunAt: Math.max(normalDeadline, protectedUntil), interval,
-        kind: protectedUntil > normalDeadline ? "retry" : "normal",
+        nextRunAt: retry ? protectedUntil : normalDeadline ?? this.#lastCompletedAt, interval,
+        kind: retry ? "retry" : normalDeadline === null ? "idle" : "normal",
       });
       return;
     }
@@ -445,7 +526,9 @@ export class LedgerIngestScheduler {
     let kind: LedgerScheduleKind = "normal";
     if (result?.status === "PARTIAL") {
       // Keep durable catch-up and compensation continuations ahead of ordinary waits.
-      delay = 0;
+      // On demand, never send them back to back: consecutive requests milliseconds
+      // apart (normal then compensation) can trip the provider's rate limit.
+      delay = this.#onDemand ? Math.max(ON_DEMAND_CONTINUATION_SPACING_MILLISECONDS, this.#minimumIntervalMilliseconds) : 0;
       kind = "continuation";
     }
     if (result === null || result.status === "FAILED") {
@@ -468,8 +551,10 @@ export class LedgerIngestScheduler {
           Math.max(1_000, (result.retryAfterSeconds ?? 1) * 1_000),
         );
       } else {
+        // Throttling recovers automatically: bounded backoff unless Retry-After asks for longer.
+        const rateLimited = result?.errorCode === "remote_rate_limited";
         const exponential = Math.min(
-          LedgerIngestScheduler.#maximumRetryDelayMilliseconds,
+          rateLimited ? LedgerIngestScheduler.#rateLimitMaximumBackoffMilliseconds : LedgerIngestScheduler.#maximumRetryDelayMilliseconds,
           interval * 2 ** Math.max(0, this.#consecutiveFailures - 1),
         );
         const retryAfter = result?.retryAfterSeconds !== null &&
@@ -482,9 +567,15 @@ export class LedgerIngestScheduler {
         );
       }
     }
+    let nextRunAt = this.#lastCompletedAt + delay;
+    if (kind === "normal" && this.#onDemand) {
+      const due = this.#onDemandDueAtOrInterval(this.#lastCompletedAt, interval);
+      if (due === null) kind = "idle";
+      else nextRunAt = due;
+    }
     this.#recordSchedule({
       gate: { completedAt: this.#lastCompletedAt, protectedUntil: kind === "retry" ? this.#lastCompletedAt + delay : 0, continuation: kind === "continuation" },
-      nextRunAt: this.#lastCompletedAt + delay, interval, kind,
+      nextRunAt, interval, kind,
     });
   }
 }

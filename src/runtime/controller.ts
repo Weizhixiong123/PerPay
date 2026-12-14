@@ -19,6 +19,7 @@ import {
   normalLedgerOverlapMilliseconds,
   isUnchangedLedgerScan,
   parseOccurredAt,
+  CHECKOUT_SAFETY_LAG_MILLISECONDS,
   type LedgerSchedulerHealth,
   type LedgerStore,
 } from "../ledger/index.ts";
@@ -59,6 +60,8 @@ export interface PaymentRuntimeStatus {
   readonly activeProviderAccountKey: string | null;
   readonly scanIntervalMilliseconds: number | null;
   readonly maximumSuccessAgeMilliseconds: number | null;
+  /** On-demand collection: freshness is not required while the scanner is healthy and idle. */
+  readonly onDemand?: boolean;
 }
 
 interface RuntimeControllerOptions {
@@ -85,6 +88,39 @@ export interface AccountRuntimeHealth {
   readonly lastSuccessAt: number | null;
   readonly lastErrorCode: string | null;
   readonly collectionReady: boolean;
+  /** Whether a customer may start a payment check for this account's orders. */
+  readonly verificationReady?: boolean;
+}
+
+/**
+ * In on-demand mode these codes describe normal progress or self-recovering
+ * throttling, not an account fault: catch-up after an idle period, a deferred
+ * compensation sweep, or a provider rate limit with automatic backoff.
+ */
+const ON_DEMAND_BENIGN_ERROR_CODES: ReadonlySet<string> = new Set([
+  "compensation_continuation",
+  "normal_continuation",
+  "request_budget_exhausted",
+  "remote_rate_limited",
+]);
+
+/** Health gate shared by order admission and customer checks. */
+export function ledgerCollectionReady(
+  health: Pick<LedgerSchedulerHealth, "state" | "lastSuccessAt" | "lastErrorCode">,
+  now: number,
+  provider: { readonly maximumSuccessAgeMilliseconds: number; readonly scanMode?: string | undefined },
+  allowCompensationContinuation = true,
+): boolean {
+  if (health.state === "stopped") return false;
+  if (provider.scanMode === "ON_DEMAND") {
+    // An idle on-demand account is not stale: the next customer check or order
+    // deadline collects first. It must still have completed a scan in this
+    // process, and real faults (credentials, signatures, storage) still block.
+    return health.lastSuccessAt !== null &&
+      (health.lastErrorCode === null || ON_DEMAND_BENIGN_ERROR_CODES.has(health.lastErrorCode));
+  }
+  return (health.lastErrorCode === null || (allowCompensationContinuation && health.lastErrorCode === "compensation_continuation")) &&
+    isFresh(health.lastSuccessAt, now, provider.maximumSuccessAgeMilliseconds);
 }
 
 const disabledLedgerHealth: RevisionedLedgerHealth = Object.freeze({
@@ -212,14 +248,15 @@ export class RuntimeController {
     const worker = this.#accountWorkers.get(accountId);
     const health = worker?.scheduler.health();
     const lastSuccessAt = health?.lastSuccessAt ?? null;
-    const ready = Boolean(account?.enabled && account.configured && health &&
-      !this.#accountTransitions.has(accountId) && !this.#transitioning && !this.#stopped && health.state !== "stopped" &&
-      // Compensation progress preserves the last completed normal coverage.
-      // The scheduler retains normal catch-up and actual errors separately.
-      (health.lastErrorCode === null || health.lastErrorCode === "compensation_continuation") &&
-      isFresh(lastSuccessAt, this.#clock(), account.provider!.maximumSuccessAgeMilliseconds));
+    const available = Boolean(account?.enabled && account.configured && health && account.provider &&
+      !this.#accountTransitions.has(accountId) && !this.#transitioning && !this.#stopped);
+    const now = this.#clock();
+    // Compensation progress preserves the last completed normal coverage.
+    // The scheduler retains normal catch-up and actual errors separately.
+    const ready = available && ledgerCollectionReady(health!, now, account!.provider!);
+    const verificationReady = available && ledgerCollectionReady(health!, now, account!.provider!, false);
     return { state: this.#accountTransitions.has(accountId) ? "transitioning" : health?.state ?? "unconfigured",
-      lastSuccessAt, lastErrorCode: health?.lastErrorCode ?? null, collectionReady: ready };
+      lastSuccessAt, lastErrorCode: health?.lastErrorCode ?? null, collectionReady: ready, verificationReady };
   }
 
   accountStatuses(): readonly { accountId: string; name: string; enabled: boolean; health: AccountRuntimeHealth }[] {
@@ -248,6 +285,7 @@ export class RuntimeController {
       activeProviderAccountKey: isProductionProvider(snapshot?.provider) ? snapshot.activeProviderAccountKey : null,
       scanIntervalMilliseconds: provider?.scanIntervalMilliseconds ?? null,
       maximumSuccessAgeMilliseconds: provider?.maximumSuccessAgeMilliseconds ?? null,
+      onDemand: provider?.scanMode === "ON_DEMAND",
     });
   }
 
@@ -344,8 +382,22 @@ export class RuntimeController {
     const scheduler = this.#accounts ? worker?.scheduler : this.#ledgerScheduler, reconciliation = this.#reconciliationScheduler;
     if (!scheduler || !reconciliation || this.#stopped || this.#transitioning) throw new Error("payment runtime unavailable");
     if (order.checkout.status !== "OPEN" || order.payment.status !== "UNPAID") return this.#checkoutVerifier.get(orderId);
+    const provider = worker ? worker.account.provider : this.#snapshot?.provider;
+    // On demand, confirm until the payment is collected or the order ends.
+    const retry = scheduler.onDemand && provider ? {
+      // A customer check reads up to its short safety lag; re-check as soon as the click is covered.
+      // The scheduler's minimum interval still spaces the requests.
+      firstRetryDelayMilliseconds: Math.min(provider.safetyLagMilliseconds, CHECKOUT_SAFETY_LAG_MILLISECONDS) + 1_000,
+      retryIntervalMilliseconds: provider.checkoutRetryIntervalMilliseconds ?? 15_000,
+      maximumRetries: provider.checkoutMaxRetries ?? 3,
+      settled: () => {
+        const current = this.#orders.adminGet(orderId);
+        return current.checkout.status !== "OPEN" || current.payment.status !== "UNPAID" || current.checkout.expiresAt <= this.#clock();
+      },
+    } : undefined;
     return this.#checkoutVerifier.request(orderId, scheduler, async () => { await reconciliation.verifyOrder(orderId); this.#orders.adminGet(orderId); },
-      () => !this.#stopped && !this.#transitioning && (worker ? this.#accountWorkers.get(order.alipayAccountId) === worker : this.#ledgerScheduler === scheduler) && this.#reconciliationScheduler === reconciliation);
+      () => !this.#stopped && !this.#transitioning && (worker ? this.#accountWorkers.get(order.alipayAccountId) === worker : this.#ledgerScheduler === scheduler) && this.#reconciliationScheduler === reconciliation,
+      retry);
   }
 
   async triggerOrder(orderId: string): Promise<void> {
@@ -696,6 +748,7 @@ export class RuntimeController {
       clock: this.#clock,
     });
     const getIntervalMilliseconds = () => cadence.current().intervalMilliseconds;
+    const onDemand = providerSettings.scanMode === "ON_DEMAND";
     const provider = new SdkAlipayLedgerProvider({
       appId: providerSettings.appId,
       privateKey: providerSettings.privateKey,
@@ -717,6 +770,7 @@ export class RuntimeController {
       maxRequestsPerRun: 32,
       initialWindowStartMilliseconds: "activatedAt" in activation ? activation.activatedAt as number : activation.boundAt,
       clock: this.#clock,
+      onDemand,
     });
     let lastScanState: LedgerSchedulerHealth["state"] | null = null;
     let lastScanMode: string | null = null;
@@ -729,6 +783,7 @@ export class RuntimeController {
       intervalMilliseconds: providerSettings.scanIntervalMilliseconds,
       getIntervalMilliseconds,
       clock: this.#clock,
+      onDemand: onDemand ? { nextDueAt: coveredFrom => cadence.nextOnDemandDeadline(coveredFrom) } : undefined,
       onResult: (result, health) => {
         const currentCadence = cadence.current();
         const stateChanged = health.state !== lastScanState || currentCadence.mode !== lastScanMode;
@@ -738,7 +793,7 @@ export class RuntimeController {
             (!isUnchangedLedgerScan(result) && result.status !== "SKIPPED")) console.log(JSON.stringify({
           level: result.status === "FAILED" ? "warn" : "info",
           event: "ledger_scan_finished",
-          scan_mode: currentCadence.mode,
+          scan_mode: onDemand ? "on_demand" : currentCadence.mode,
           scan_interval_milliseconds: currentCadence.intervalMilliseconds,
           payment_revision: snapshot.paymentRevision,
           provider_account_key: providerAccountKey,

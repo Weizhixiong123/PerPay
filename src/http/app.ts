@@ -108,6 +108,7 @@ import type {
   RevisionedLedgerHealth,
   RevisionedReconciliationHealth,
 } from "../runtime/index.ts";
+import { ledgerCollectionReady } from "../runtime/index.ts";
 import {
   advancedSettingsInputSchema,
   backupSettingsInputSchema,
@@ -245,7 +246,7 @@ const ledgerConflictResolutionSchema = z.object({
 export interface AppDependencies {
   readonly activity?: ActivityRecorder | undefined;
   readonly alipayAccounts?: AlipayAccountService | undefined;
-  readonly accountHealth?: ((accountId: string) => { state: string; lastSuccessAt: number | null; lastErrorCode: string | null; collectionReady: boolean }) | undefined;
+  readonly accountHealth?: ((accountId: string) => { state: string; lastSuccessAt: number | null; lastErrorCode: string | null; collectionReady: boolean; verificationReady?: boolean }) | undefined;
   readonly sites?: SiteStore | undefined;
   readonly config: AppConfig;
   readonly database: AppDatabase;
@@ -2391,6 +2392,9 @@ function parseJsonBytes<T>(bytes: Uint8Array, schema: z.ZodType<T>): T {
         minimum_scan_interval_seconds: "最小查账间隔须为 5～3600 秒且不能大于活跃查账间隔。",
         safety_lag_seconds: "查账延迟须为 5～300 秒的整数，且不能超过查账有效时限。",
         maximum_success_age_seconds: "查账有效时限须为 10～86400 秒的整数，且至少要是常规查账间隔的两倍。",
+        scan_mode: "查账模式须为按需查账（on_demand）或定时查账（scheduled）。",
+        checkout_retry_interval_seconds: "快速重试间隔须为 5～300 秒的整数。",
+        checkout_max_retries: "快速重试次数须为 0～10 的整数。",
       };
       for (const [field, hint] of Object.entries(timingHints)) {
         if (parsed.error.issues.some((issue) => issue.path[0] === field)) throw new SettingsFieldError(field, hint);
@@ -2833,8 +2837,10 @@ function collectionFreshness(
   const successAge = now - health.lastSuccessAt;
   const validAge = Number.isSafeInteger(successAge) && successAge >= 0;
   return {
-    ready:
-      health.state !== "stopped" &&
+    // On demand an idle scanner is not stale; real scanner faults still block.
+    ready: runtime.onDemand
+      ? ledgerCollectionReady(health, now, { maximumSuccessAgeMilliseconds, scanMode: "ON_DEMAND" })
+      : health.state !== "stopped" &&
       validAge &&
       successAge <= maximumSuccessAgeMilliseconds,
     lastSuccessAgeMilliseconds: validAge ? successAge : null,
@@ -2894,7 +2900,10 @@ function requirePaymentEntryReady(dependencies: AppDependencies, orderId?: strin
     const health = dependencies.accountHealth(order.alipayAccountId);
     const age = health.lastSuccessAt === null ? Infinity : (dependencies.clock?.() ?? Date.now()) - health.lastSuccessAt;
     const maximum = currentRuntimeStatus(dependencies).maximumSuccessAgeMilliseconds ?? 0;
-    if (["unconfigured", "transitioning", "stopped"].includes(health.state) || health.lastErrorCode !== null || age < 0 || age > maximum) {
+    // The runtime decides per account; on demand, an idle account's last scan may be old
+    // and the customer's check is what collects. Otherwise require recent, error-free collection.
+    const ready = health.verificationReady ?? (health.lastErrorCode === null && age >= 0 && age <= maximum);
+    if (["unconfigured", "transitioning", "stopped"].includes(health.state) || !ready) {
       throw new HttpApiError(503, "reconciliation_not_ready", "这笔订单的收款账号暂时无法查账，请稍后重试。", 5);
     }
   }

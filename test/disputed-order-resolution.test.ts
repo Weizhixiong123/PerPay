@@ -147,7 +147,11 @@ it("upgrades a schema 43 dispute without rewriting the original evidence", async
       previous.exec("DROP TRIGGER payment_orders_payment_state_transition; DROP TRIGGER financial_exceptions_resolution_once; DROP TRIGGER disputed_manual_settlement_reason;");
       previous.exec(trigger(5, "payment_orders_payment_state_transition"));
       previous.exec(trigger(9, "financial_exceptions_resolution_once"));
-      previous.exec("DELETE FROM schema_migrations WHERE version = 44;");
+      // Roll back every later migration too, so the catalog stays a contiguous prefix.
+      previous.exec(`ALTER TABLE runtime_configuration DROP COLUMN provider_scan_mode;
+        ALTER TABLE runtime_configuration DROP COLUMN checkout_verification_retry_milliseconds;
+        ALTER TABLE runtime_configuration DROP COLUMN checkout_verification_max_retries;
+        DELETE FROM schema_migrations WHERE version >= 44;`);
     } finally { previous.close(); }
     const upgraded = await AppDatabase.open(path, { masterKey: f.services.config.masterKey });
     try {

@@ -1106,7 +1106,8 @@ describe("manual verification versus background refresh", () => {
     );
     await check;
     expect(view.getSnapshot().busy).toBe(true);
-    expect(view.getSnapshot().feedback).toContain("等待核实");
+    expect(view.getSnapshot().feedback).toContain("正在确认付款");
+    expect(view.getSnapshot().feedback).toContain("请勿重复付款");
     const progress = view.refresh();
     pending.finish(
       response({

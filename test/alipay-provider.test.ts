@@ -706,3 +706,36 @@ function fakePage(pageNo: number, pageSize: number, totalSize: number, accountLo
     },
   };
 }
+
+describe("Alipay throttling classification", () => {
+  const classify = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    classifyHttpResponse({ status, headers, body: Buffer.from(typeof body === "string" ? body : JSON.stringify(body), "utf8") }, "trace-limit");
+
+  it("treats business throttling codes and messages as retryable rate limits", () => {
+    for (const [status, body] of [
+      [400, { code: "isv.app-call-limited", message: "应用调用次数超限" }],
+      [403, { code: "aop.ACCESS_LIMITED", message: "调用频率超限" }],
+      // Observed in production: previously misread as permanent (400) or authorization (403), pausing collection for 15 minutes.
+      [400, { code: "SYSTEM_RATE_LIMIT", message: "系统限流" }],
+      [403, { code: "SYSTEM_RATE_LIMIT" }],
+      [400, { error_response: { code: "40004", msg: "Business Failed", sub_code: "isp.call-limited", sub_msg: "调用频次超限" } }],
+      [503, { code: "SYSTEM_ERROR", message: "接口限流，请稍后重试" }],
+    ] as const) {
+      const error = classify(status, body);
+      assert.equal(error.kind, "rate_limited", JSON.stringify(body));
+      assert.equal(error.code, "remote_rate_limited");
+      assert.equal(error.retryable, true);
+      assert.equal(error.status, status);
+    }
+    assert.equal(classify(400, { code: "isv.app-call-limited" }, { "retry-after": "42" }).retryAfterSeconds, 42);
+    assert.equal(classify(429, "not json").kind, "rate_limited");
+  });
+
+  it("keeps real authentication, permission and request failures as they were", () => {
+    assert.equal(classify(401, { code: "isv.app-call-limited" }).kind, "authentication");
+    assert.equal(classify(403, { code: "INSUFFICIENT_ISV_PERMISSIONS", message: "ISV权限不足" }).kind, "authorization");
+    assert.equal(classify(400, { code: "INVALID_PARAMETER", message: "参数有误，page_size 超出限制" }).kind, "permanent");
+    assert.equal(classify(400, "<html>limit</html>").kind, "permanent");
+    assert.equal(classify(500, { code: "SYSTEM_ERROR" }).kind, "transient");
+  });
+});

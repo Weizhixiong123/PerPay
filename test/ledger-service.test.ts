@@ -767,6 +767,53 @@ describe("LedgerIngestService", () => {
     });
   });
 
+  it("on demand, scans the newest bill first and spaces ten-minute sweeps by their lookback", async () => {
+    await withDatabase(async ({ store }) => {
+      const empty = () => new ScriptedProvider([providerPage(1, 1, 0, false, [])]);
+      const onDemand = (at: number) => serviceFor(empty(), store, { maxRequestsPerRun: 4, clock: () => at, onDemand: true });
+      assert.equal((await onDemand(NOW).run("startup")).status, "COMPLETED");
+
+      // A scheduled scanner would sweep first here; on demand the customer's normal scan goes first.
+      const check = await onDemand(NOW + 11 * 60_000).run("checkout_check");
+      assert.equal(store.getRun(check.ingestRunId!)?.scanKind, "NORMAL");
+      assert.equal(check.status, "PARTIAL");
+      assert.equal(check.normalCompleted, true);
+      assert.equal(check.errorCode, "compensation_continuation");
+      const sweep = await onDemand(NOW + 11 * 60_000 + 1_000).run("scheduled");
+      assert.equal(store.getRun(sweep.ingestRunId!)?.scanKind, "COMPENSATION_10M");
+      assert.equal(sweep.status, "COMPLETED");
+
+      // Two minutes later a scheduled scanner would sweep again; on demand it waits for the lookback.
+      const next = await onDemand(NOW + 13 * 60_000).run("checkout_check");
+      assert.equal(store.getRun(next.ingestRunId!)?.scanKind, "NORMAL");
+      assert.equal(next.status, "COMPLETED");
+      const later = await onDemand(NOW + 22 * 60_000).run("checkout_check");
+      assert.equal(store.getRun(later.ingestRunId!)?.scanKind, "NORMAL");
+      assert.equal(later.errorCode, "compensation_continuation");
+    });
+  });
+
+  it("on demand, reads a customer's check up to two seconds ago and later scans re-read the tail safely", async () => {
+    await withDatabase(async ({ store }) => {
+      const empty = () => new ScriptedProvider([providerPage(1, 1, 0, false, [])]);
+      const scan = (at: number, reason: string) =>
+        serviceFor(empty(), store, { maxRequestsPerRun: 4, safetyLagMilliseconds: 10_000, clock: () => at, onDemand: true }).run(reason);
+      assert.equal((await scan(NOW, "startup")).status, "COMPLETED");
+      assert.equal(store.getCursor("primary", "NORMAL")?.windowEnd, "2026-08-14 11:59:50");
+      const check = await scan(NOW + 5_000, "checkout_check");
+      assert.equal(check.status, "COMPLETED");
+      assert.equal(check.normalCompleted, true);
+      assert.equal(store.getRun(check.ingestRunId!)?.windowEnd, "2026-08-14 12:00:03");
+      // A regular scan keeps the full safety lag; it re-reads behind the newer cursor without error.
+      const regular = await scan(NOW + 6_000, "scheduled");
+      assert.notEqual(regular.status, "FAILED");
+      assert.equal(store.getRun(regular.ingestRunId!)?.windowEnd, "2026-08-14 11:59:56");
+      // Scheduled mode keeps the full lag even for customer checks.
+      const scheduled = await serviceFor(empty(), store, { maxRequestsPerRun: 4, safetyLagMilliseconds: 10_000, clock: () => NOW + 20_000 }).run("checkout_check");
+      assert.equal(store.getRun(scheduled.ingestRunId!)?.windowEnd, "2026-08-14 12:00:10");
+    });
+  });
+
   it("does not advance a due compensation layer when its provider scan fails", async () => {
     await withDatabase(async ({ store }) => {
       await serviceFor(
@@ -1469,6 +1516,7 @@ function serviceFor(
     readonly getScanIntervalMilliseconds?: () => number;
     readonly safetyLagMilliseconds?: number;
     readonly clock?: () => number;
+    readonly onDemand?: boolean;
   },
 ): LedgerIngestService {
   return new LedgerIngestService({
@@ -1482,6 +1530,7 @@ function serviceFor(
     ...(options.getScanIntervalMilliseconds ? { getScanIntervalMilliseconds: options.getScanIntervalMilliseconds } : {}),
     maxRequestsPerRun: options.maxRequestsPerRun,
     clock: options.clock ?? (() => NOW),
+    ...(options.onDemand ? { onDemand: true } : {}),
   });
 }
 

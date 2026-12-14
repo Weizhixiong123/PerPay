@@ -7,7 +7,7 @@ import { appendAuditEvent, IdentityTransaction } from "../database/identity-stor
 import { normalizeProviderIdentity } from "../ledger/model.ts";
 import { RuntimeSecretCipher, type EncryptedSecret } from "../settings/crypto.ts";
 import {
-  parseProviderApplicationPrivateKey, parseProviderKeys, parsePlatformPublicKey,
+  collectionModeSettings, parseProviderApplicationPrivateKey, parseProviderKeys, parsePlatformPublicKey,
   publicKeyFingerprint, providerEndpoint,
   isProductionProvider, PRODUCTION_PROVIDER_ENDPOINT,
   type ProviderApplicationKeyMaterial, type ProviderApplicationKeyChange, type ProviderSettings,
@@ -257,7 +257,8 @@ export class AlipayAccountStore {
     const row=db.prepare("SELECT * FROM runtime_configuration WHERE singleton_key=1").get()!;
     return {timeoutMilliseconds:Number(row.provider_timeout_milliseconds),scanIntervalMilliseconds:Number(row.provider_scan_interval_milliseconds),
       activeScanIntervalMilliseconds:Number(row.provider_active_scan_interval_milliseconds),minimumScanIntervalMilliseconds:Number(row.provider_minimum_scan_interval_milliseconds),
-      safetyLagMilliseconds:Number(row.provider_safety_lag_milliseconds),maximumSuccessAgeMilliseconds:Number(row.provider_maximum_success_age_milliseconds)};
+      safetyLagMilliseconds:Number(row.provider_safety_lag_milliseconds),maximumSuccessAgeMilliseconds:Number(row.provider_maximum_success_age_milliseconds),
+      ...collectionModeSettings(row)};
   }
   #row(db:DatabaseSync,id:string):AccountRow {
     alipayAccountIdSchema.parse(id);

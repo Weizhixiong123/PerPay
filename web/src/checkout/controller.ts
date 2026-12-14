@@ -318,7 +318,7 @@ export function createCheckoutController(initial: CheckoutInitial) {
             emit({
               feedback:
                 progress.state === "WAITING"
-                  ? `等待核实，预计至少 ${progress.retry_after_seconds} 秒后开始。`
+                  ? `正在确认付款，约 ${progress.retry_after_seconds} 秒后再次查询支付宝记录，请勿重复付款。`
                   : progress.state === "SCANNING"
                     ? "正在查询支付宝付款记录…"
                     : "正在核对付款结果…",

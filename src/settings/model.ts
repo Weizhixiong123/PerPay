@@ -15,6 +15,7 @@ import { isValidWebhookDnsHostname } from "../infrastructure/network/public-addr
 import { collectionCodeError } from "../shared/collection-code.ts";
 import { MIN_AMOUNT_REUSE_COOLDOWN_SECONDS, MAX_AMOUNT_REUSE_COOLDOWN_SECONDS } from "../orders/model.ts";
 import { SettingsFieldError } from "./validation.ts";
+import { CHECKOUT_VERIFICATION_DEFAULTS, type ProviderScanMode } from "../shared/provider-defaults.ts";
 
 export const API_CLIENT_ID = "default" as const;
 export const PRODUCTION_PROVIDER_ENDPOINT = "https://openapi.alipay.com" as const;
@@ -63,6 +64,31 @@ export interface ProviderSettings {
   readonly minimumScanIntervalMilliseconds?: number;
   readonly safetyLagMilliseconds: number;
   readonly maximumSuccessAgeMilliseconds: number;
+  /** ON_DEMAND scans only on startup, customer checks, order deadlines and retries. */
+  readonly scanMode?: ProviderScanMode;
+  readonly checkoutRetryIntervalMilliseconds?: number;
+  readonly checkoutMaxRetries?: number;
+}
+
+/** Collection mode columns, when the row carries them (SELECT * on v45+). */
+export function collectionModeSettings(row: {
+  readonly provider_scan_mode?: unknown;
+  readonly checkout_verification_retry_milliseconds?: unknown;
+  readonly checkout_verification_max_retries?: unknown;
+}): { scanMode?: ProviderScanMode; checkoutRetryIntervalMilliseconds?: number; checkoutMaxRetries?: number } {
+  return {
+    ...(row.provider_scan_mode === "ON_DEMAND" || row.provider_scan_mode === "SCHEDULED" ? { scanMode: row.provider_scan_mode } : {}),
+    ...(row.checkout_verification_retry_milliseconds === undefined || row.checkout_verification_retry_milliseconds === null ? {}
+      : { checkoutRetryIntervalMilliseconds: storedInteger(row.checkout_verification_retry_milliseconds, "checkout verification retry interval") }),
+    ...(row.checkout_verification_max_retries === undefined || row.checkout_verification_max_retries === null ? {}
+      : { checkoutMaxRetries: storedInteger(row.checkout_verification_max_retries, "checkout verification retries") }),
+  };
+}
+
+function storedInteger(value: unknown, label: string): number {
+  const parsed = typeof value === "bigint" || typeof value === "number" ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`${label} is invalid`);
+  return parsed;
 }
 
 /** Historical settings remain readable; only production credentials may be used live. */
@@ -299,6 +325,9 @@ export function parseProviderKeys(input: {
   readonly minimumScanIntervalMilliseconds?: number;
   readonly safetyLagMilliseconds: number;
   readonly maximumSuccessAgeMilliseconds: number;
+  readonly scanMode?: ProviderScanMode | undefined;
+  readonly checkoutRetryIntervalMilliseconds?: number | undefined;
+  readonly checkoutMaxRetries?: number | undefined;
 }): ProviderSettings {
   const applicationKey = parseProviderApplicationPrivateKey(input.privateKey);
   const privateKeyPem = applicationKey.privateKeyPem;
@@ -325,6 +354,9 @@ export function parseProviderKeys(input: {
     minimumScanIntervalMilliseconds: input.minimumScanIntervalMilliseconds ?? input.activeScanIntervalMilliseconds,
     safetyLagMilliseconds: input.safetyLagMilliseconds,
     maximumSuccessAgeMilliseconds: input.maximumSuccessAgeMilliseconds,
+    scanMode: input.scanMode ?? "SCHEDULED",
+    checkoutRetryIntervalMilliseconds: input.checkoutRetryIntervalMilliseconds ?? CHECKOUT_VERIFICATION_DEFAULTS.retryIntervalSeconds * 1_000,
+    checkoutMaxRetries: input.checkoutMaxRetries ?? CHECKOUT_VERIFICATION_DEFAULTS.maximumRetries,
   });
 }
 

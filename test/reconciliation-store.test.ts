@@ -845,6 +845,31 @@ describe("automatic reconciliation settlement", () => {
 });
 
 describe("ledger cadence from durable orders", () => {
+  it("polls on demand only while orders are open, then checks each unpaid deadline twice", async () => {
+    await withStores(({ database, orders, reconciliation, recordCredit }) => {
+      let now = BASE_TIME;
+      const policy = cadencePolicy(database, () => now);
+      assert.equal(policy.nextOnDemandDeadline(null), null);
+      const unpaid = createOrder(orders, "deadline-unpaid", 1_000);
+      const paid = createOrder(orders, "deadline-paid", 2_000);
+      // Open orders: poll at the normal interval (30s here) from the last covered scan.
+      assert.equal(policy.nextOnDemandDeadline(null), BASE_TIME + 30_000);
+      assert.equal(policy.nextOnDemandDeadline(BASE_TIME + 10_000), BASE_TIME + 40_000);
+      assert.equal(policy.nextOnDemandDeadline(BASE_TIME - 60 * 60_000), BASE_TIME);
+      const credit = recordCredit("deadline-paid-credit", paid.order.payableAmountCents, EVENT_TIME);
+      now = BASE_TIME + 120_000;
+      assert.equal(reconciliation.reconcileEntry(credit.ledgerEntryId, now).kind, "auto_settled");
+      // After the unpaid order ends: once its tail is visible (lag 10s + 2s), and again ten minutes later.
+      now = unpaid.order.expiresAt + 1;
+      const due = unpaid.order.expiresAt + 12_000;
+      assert.equal(policy.nextOnDemandDeadline(now), due);
+      assert.equal(policy.nextOnDemandDeadline(due), due + 10 * 60_000);
+      assert.equal(policy.nextOnDemandDeadline(due + 10 * 60_000), null);
+      now = due + 25 * 60 * 60 * 1_000;
+      assert.equal(policy.nextOnDemandDeadline(null), null);
+    });
+  });
+
   it("stays active until every payable order is confirmed and does not tail confirmed orders", async () => {
     await withStores(({ database, orders, reconciliation, recordCredit }) => {
       let now = BASE_TIME;

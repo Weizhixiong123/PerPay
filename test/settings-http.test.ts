@@ -228,6 +228,29 @@ describe("adaptive scan settings HTTP contract", () => {
       assert.equal(restored.status, 422);
       assert.equal(settings.instanceView().collection_policy.active_scan_interval_seconds, 5);
       assert.equal(settings.instanceView().collection_policy.minimum_scan_interval_seconds, 5);
+
+      // Collection mode: defaults to scheduled, saves on demand, and older clients that omit it keep it.
+      assert.equal(provider.scan_mode, "scheduled");
+      assert.equal(provider.checkout_retry_interval_seconds, 15);
+      assert.equal(provider.checkout_max_retries, 3);
+      const current = settings.instanceView();
+      for (const [field, value] of [["scan_mode", "sometimes"], ["checkout_retry_interval_seconds", 4], ["checkout_max_retries", 11]] as const) {
+        const rejected = await update({ ...current.collection_policy, revision: current.revision, [field]: value });
+        assert.equal(rejected.status, 422);
+        assert.ok(((await rejected.json()) as { error: { fields: Record<string, string> } }).error.fields[field]);
+      }
+      const onDemand = await update({ ...current.collection_policy, revision: current.revision, scan_mode: "on_demand",
+        checkout_retry_interval_seconds: 20, checkout_max_retries: 2, minimum_scan_interval_seconds: 5 });
+      assert.equal(onDemand.status, 200);
+      const switched = settings.instanceView();
+      assert.equal(switched.revision, current.revision + 1);
+      assert.equal(switched.collection_policy.scan_mode, "on_demand");
+      assert.equal(switched.collection_policy.checkout_retry_interval_seconds, 20);
+      assert.equal(switched.collection_policy.checkout_max_retries, 2);
+      const { scan_mode: _mode, checkout_retry_interval_seconds: _retry, checkout_max_retries: _count, ...older } = switched.collection_policy;
+      assert.equal((await update({ ...older, revision: switched.revision })).status, 200);
+      assert.equal(settings.instanceView().collection_policy.scan_mode, "on_demand");
+      assert.equal(settings.instanceView().collection_policy.checkout_max_retries, 2);
     } finally {
       database.close();
       assert.ok(directory.startsWith(join(tmpdir(), "perpay-http-adaptive-settings-")));

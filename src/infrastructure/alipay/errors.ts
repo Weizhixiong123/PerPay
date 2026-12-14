@@ -179,6 +179,21 @@ export function classifyHttpResponse(response: RawV3Response, traceId: string): 
   const retryAfterSeconds = parseRetryAfter(headers);
   const status = response.status;
   const rawBody = response.body;
+  // Alipay often reports throttling as a business error code in a 4xx/5xx body
+  // (for example isv.app-call-limited) rather than HTTP 429. Treat it as
+  // retryable throttling instead of a permanent or authorization failure.
+  if (status === 429 || (status >= 400 && status !== 401 && isRateLimitBody(rawBody))) {
+    return new AlipayProviderError({
+      kind: "rate_limited",
+      code: "remote_rate_limited",
+      message: "provider rate limit reached",
+      status,
+      retryAfterSeconds,
+      traceId,
+      rawBody,
+      responseHeaders: headers,
+    });
+  }
   if (status === 401) {
     return new AlipayProviderError({
       kind: "authentication",
@@ -196,18 +211,6 @@ export function classifyHttpResponse(response: RawV3Response, traceId: string): 
       code: "remote_authorization_failed",
       message: "provider rejected the application permission",
       status,
-      traceId,
-      rawBody,
-      responseHeaders: headers,
-    });
-  }
-  if (status === 429) {
-    return new AlipayProviderError({
-      kind: "rate_limited",
-      code: "remote_rate_limited",
-      message: "provider rate limit reached",
-      status,
-      retryAfterSeconds,
       traceId,
       rawBody,
       responseHeaders: headers,
@@ -245,6 +248,48 @@ export function classifyHttpResponse(response: RawV3Response, traceId: string): 
     rawBody,
     responseHeaders: headers,
   });
+}
+
+const RATE_LIMIT_CODE_PATTERN = /call[-_.]?limit|frequen|too[-_.]?many|rate[-_.]?limit|flow[-_.]?control|throttl|limit[-_.]?exceed|exceed[-_.]?limit|qps/i;
+const RATE_LIMIT_MESSAGE_PATTERN = /限流|频率|频繁|频次|调用次数超限|流量控制|too many requests|rate limit/i;
+const RATE_LIMIT_BODY_MAXIMUM_BYTES = 64 * 1024;
+
+/** Reads only the error code/message fields of a provider error body; never throws. */
+export function isRateLimitBody(body: string | Uint8Array | null | undefined): boolean {
+  if (body === null || body === undefined) return false;
+  let text: string;
+  try {
+    const bytes = typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
+    if (bytes > RATE_LIMIT_BODY_MAXIMUM_BYTES) return false;
+    text = typeof body === "string" ? body : new TextDecoder("utf-8", { fatal: false }).decode(body);
+  } catch {
+    return false;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  const records: Record<string, unknown>[] = [];
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    records.push(parsed as Record<string, unknown>);
+    // v2-style gateways nest the result under *_response / error_response.
+    for (const value of Object.values(parsed as Record<string, unknown>)) {
+      if (value && typeof value === "object" && !Array.isArray(value)) records.push(value as Record<string, unknown>);
+    }
+  }
+  for (const record of records) {
+    for (const key of ["code", "sub_code", "subCode", "error_code"]) {
+      const value = record[key];
+      if (typeof value === "string" && RATE_LIMIT_CODE_PATTERN.test(value)) return true;
+    }
+    for (const key of ["message", "msg", "sub_msg", "subMsg"]) {
+      const value = record[key];
+      if (typeof value === "string" && RATE_LIMIT_MESSAGE_PATTERN.test(value)) return true;
+    }
+  }
+  return false;
 }
 
 export function parseRetryAfter(headers: V3Headers): number | undefined {

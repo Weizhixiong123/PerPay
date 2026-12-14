@@ -4,7 +4,8 @@ import { SiteStore } from "../sites/store.ts";
 import { EpayStore } from "../epay/store.ts";
 import { ensureRuntimeMasterKeyGuard } from "./master-key-guard.ts";
 import { collectionPolicyInputSchema, type CollectionPolicyInput } from "./collection-policy.ts";
-import { collectionCodeInputSchema, type CollectionCodeInput } from "./model.ts";
+import { collectionCodeInputSchema, collectionModeSettings, type CollectionCodeInput } from "./model.ts";
+import { CHECKOUT_VERIFICATION_DEFAULTS } from "../shared/provider-defaults.ts";
 import { readAdminAccess, type AdminAccessInput, type AdminAccess } from "./admin-access.ts";
 import type { DatabaseSync } from "node:sqlite";
 
@@ -51,7 +52,8 @@ const SETTINGS_AUDIT_FIELDS = [
   "admin_access", "collection_code_payload", "order_ttl_seconds", "amount_offset_maximum_cents", "amount_reuse_cooldown_seconds",
   "provider_environment", "provider_app_id", "provider_timeout_milliseconds", "provider_scan_interval_milliseconds",
   "provider_minimum_scan_interval_milliseconds", "provider_active_scan_interval_milliseconds", "provider_safety_lag_milliseconds",
-  "provider_maximum_success_age_milliseconds", "webhook_enabled", "webhook_allowed_origin", "webhook_timeout_milliseconds",
+  "provider_maximum_success_age_milliseconds", "provider_scan_mode", "checkout_verification_retry_milliseconds",
+  "checkout_verification_max_retries", "webhook_enabled", "webhook_allowed_origin", "webhook_timeout_milliseconds",
   "webhook_maximum_attempts", "webhook_retry_base_milliseconds", "webhook_retry_maximum_milliseconds",
   "checkout_key_rotation_days", "checkout_terminal_observation_seconds", "backup_interval_seconds", "backup_keep_count",
   "system_name", "checkout_help_url", "checkout_show_product_name", "dashboard_chart_type",
@@ -91,6 +93,10 @@ interface ConfigurationRow {
   readonly provider_active_scan_interval_milliseconds: bigint | number;
   readonly provider_safety_lag_milliseconds: bigint | number;
   readonly provider_maximum_success_age_milliseconds: bigint | number;
+  /** Absent only in legacy pre-v45 snapshots read by explicit column lists. */
+  readonly provider_scan_mode?: string;
+  readonly checkout_verification_retry_milliseconds?: bigint | number;
+  readonly checkout_verification_max_retries?: bigint | number;
   readonly webhook_enabled: bigint | number;
   readonly webhook_allowed_origin: string | null;
   readonly webhook_timeout_milliseconds: bigint | number;
@@ -753,7 +759,8 @@ export class RuntimeSettingsStore {
 
   collectionPolicy(): CollectionPolicyInput {
     return this.#database.read(connection => {
-      const row = connection.prepare("SELECT revision, provider_timeout_milliseconds, provider_scan_interval_milliseconds, provider_active_scan_interval_milliseconds, provider_minimum_scan_interval_milliseconds, provider_safety_lag_milliseconds, provider_maximum_success_age_milliseconds FROM runtime_configuration WHERE singleton_key = 1").get() as Record<string, number | bigint> | undefined;
+      // SELECT * keeps older schemas (before the collection mode columns) readable.
+      const row = connection.prepare("SELECT * FROM runtime_configuration WHERE singleton_key = 1").get() as Record<string, number | bigint | string | null> | undefined;
       if (!row) throw new Error("runtime configuration singleton is missing");
       return collectionPolicyInputSchema.parse({
         revision: Number(row.revision), timeout_milliseconds: Number(row.provider_timeout_milliseconds),
@@ -762,6 +769,11 @@ export class RuntimeSettingsStore {
         minimum_scan_interval_seconds: Number(row.provider_minimum_scan_interval_milliseconds) / 1000,
         safety_lag_seconds: Number(row.provider_safety_lag_milliseconds) / 1000,
         maximum_success_age_seconds: Number(row.provider_maximum_success_age_milliseconds) / 1000,
+        scan_mode: row.provider_scan_mode === "ON_DEMAND" ? "on_demand" : "scheduled",
+        checkout_retry_interval_seconds: row.checkout_verification_retry_milliseconds === undefined
+          ? CHECKOUT_VERIFICATION_DEFAULTS.retryIntervalSeconds : Number(row.checkout_verification_retry_milliseconds) / 1000,
+        checkout_max_retries: row.checkout_verification_max_retries === undefined
+          ? CHECKOUT_VERIFICATION_DEFAULTS.maximumRetries : Number(row.checkout_verification_max_retries),
       });
     });
   }
@@ -770,9 +782,19 @@ export class RuntimeSettingsStore {
     const parsed = collectionPolicyInputSchema.parse(input);
     return this.#write(connection => {
       assertRevision(connection, parsed.revision);
+      const modeColumns = hasCollectionModeColumns(connection);
+      const modeChanged = parsed.scan_mode !== undefined || parsed.checkout_retry_interval_seconds !== undefined || parsed.checkout_max_retries !== undefined;
+      if (modeChanged && !modeColumns) throw new Error("collection mode settings require a database upgrade");
+      // One statement: the revision guard allows exactly one revision step per save.
       assertUpdated(connection.prepare(
-        "UPDATE runtime_configuration SET revision = revision + 1, payment_revision = payment_revision + 1, provider_timeout_milliseconds = ?, provider_scan_interval_milliseconds = ?, provider_active_scan_interval_milliseconds = ?, provider_minimum_scan_interval_milliseconds = ?, provider_safety_lag_milliseconds = ?, provider_maximum_success_age_milliseconds = ?, updated_at = ? WHERE singleton_key = 1 AND revision = ?",
-      ).run(parsed.timeout_milliseconds, parsed.scan_interval_seconds * 1000, parsed.active_scan_interval_seconds * 1000, parsed.minimum_scan_interval_seconds * 1000, parsed.safety_lag_seconds * 1000, parsed.maximum_success_age_seconds * 1000, now, parsed.revision).changes);
+        `UPDATE runtime_configuration SET revision = revision + 1, payment_revision = payment_revision + 1, provider_timeout_milliseconds = ?, provider_scan_interval_milliseconds = ?, provider_active_scan_interval_milliseconds = ?, provider_minimum_scan_interval_milliseconds = ?, provider_safety_lag_milliseconds = ?, provider_maximum_success_age_milliseconds = ?,${modeColumns
+          ? " provider_scan_mode = COALESCE(?, provider_scan_mode), checkout_verification_retry_milliseconds = COALESCE(?, checkout_verification_retry_milliseconds), checkout_verification_max_retries = COALESCE(?, checkout_verification_max_retries)," : ""} updated_at = ? WHERE singleton_key = 1 AND revision = ?`,
+      ).run(parsed.timeout_milliseconds, parsed.scan_interval_seconds * 1000, parsed.active_scan_interval_seconds * 1000, parsed.minimum_scan_interval_seconds * 1000, parsed.safety_lag_seconds * 1000, parsed.maximum_success_age_seconds * 1000,
+        ...(modeColumns ? [
+          parsed.scan_mode === undefined ? null : parsed.scan_mode === "on_demand" ? "ON_DEMAND" : "SCHEDULED",
+          parsed.checkout_retry_interval_seconds === undefined ? null : parsed.checkout_retry_interval_seconds * 1000,
+          parsed.checkout_max_retries ?? null,
+        ] : []), now, parsed.revision).changes);
       appendSettingsAudit(connection, audit, now, "settings.collection_policy_updated", { revision: parsed.revision + 1, payment_revision_changed: true });
       return this.#paymentSnapshot(connection);
     });
@@ -998,6 +1020,7 @@ export class RuntimeSettingsStore {
           row.provider_maximum_success_age_milliseconds,
           "provider maximum success age",
         ),
+        ...collectionModeSettings(row),
       });
     }
 
@@ -1077,6 +1100,12 @@ export { API_CLIENT_ID };
 
 function hasSiteSchema(connection: DatabaseSync): boolean {
   return connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sites'").get() !== undefined;
+}
+
+function hasCollectionModeColumns(connection: DatabaseSync): boolean {
+  return connection.prepare(
+    "SELECT 1 FROM pragma_table_info('runtime_configuration') WHERE name = 'provider_scan_mode'",
+  ).get() !== undefined;
 }
 
 function readConfiguration(connection: DatabaseSync): ConfigurationRow {

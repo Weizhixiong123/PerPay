@@ -399,7 +399,9 @@ export class RuntimeSettingsService {
 
   saveProviderApplication(input: ProviderApplicationInput, audit: SettingsAuditContext): Promise<RuntimeSettingsView | InstanceSettingsView> {
     const parsed = providerApplicationInputSchema.parse(input);
-    return this.saveProvider({ ...this.#store.collectionPolicy(), ...parsed }, audit);
+    // Collection mode is saved only through the collection policy; the provider schema stays strict.
+    const { scan_mode: _scanMode, checkout_retry_interval_seconds: _retryInterval, checkout_max_retries: _maxRetries, ...policy } = this.#store.collectionPolicy();
+    return this.saveProvider({ ...policy, ...parsed }, audit);
   }
 
   saveCollectionCode(input: CollectionCodeInput, audit: SettingsAuditContext): Promise<RuntimeSettingsView | InstanceSettingsView> {
@@ -909,6 +911,9 @@ function candidateProvider(current: ProviderSettings, privateKey: string, public
     minimumScanIntervalMilliseconds: current.minimumScanIntervalMilliseconds ?? current.activeScanIntervalMilliseconds,
     safetyLagMilliseconds: current.safetyLagMilliseconds,
     maximumSuccessAgeMilliseconds: current.maximumSuccessAgeMilliseconds,
+    scanMode: current.scanMode,
+    checkoutRetryIntervalMilliseconds: current.checkoutRetryIntervalMilliseconds,
+    checkoutMaxRetries: current.checkoutMaxRetries,
   });
 }
 

@@ -358,3 +358,144 @@ describe("cancelled scan schedule persistence", () => {
     assert.equal(timers.size,0);
   });
 });
+describe("on-demand ledger scheduler", () => {
+  function onDemandScheduler(options: {
+    readonly timers: ManualTimers;
+    readonly calls: Array<{ at: number; reason: string }>;
+    readonly deadlines: number[];
+    readonly outcomes?: Outcome[];
+    readonly minimum?: number;
+  }) {
+    const pending = [...(options.outcomes ?? [])];
+    const service = {
+      async run(reason: string) {
+        options.calls.push({ at: options.timers.now, reason });
+        const outcome = pending.shift() ?? result();
+        if (outcome instanceof Error) throw outcome;
+        return typeof outcome === "function" ? outcome() : outcome;
+      },
+      stop() {},
+      async waitForIdle() {},
+    } as unknown as LedgerIngestService;
+    return new LedgerIngestScheduler({
+      service,
+      intervalMilliseconds: 30_000,
+      minimumIntervalMilliseconds: options.minimum ?? 0,
+      clock: () => options.timers.now,
+      setTimeout: options.timers.setTimeout,
+      clearTimeout: options.timers.clearTimeout,
+      // Same contract as LedgerScanCadencePolicy.nextOnDemandDeadline.
+      onDemand: { nextDueAt: coveredFrom => options.deadlines.filter(at => coveredFrom === null || at > coveredFrom).sort((a, b) => a - b)[0] ?? null },
+    });
+  }
+
+  it("scans once at startup and then stays idle without orders", async () => {
+    const timers = new ManualTimers();
+    const calls: Array<{ at: number; reason: string }> = [];
+    const scheduler = onDemandScheduler({ timers, calls, deadlines: [] });
+    scheduler.start();
+    await flush();
+    assert.deepEqual(calls.map(call => call.reason), ["startup"]);
+    assert.equal(timers.size, 0);
+    assert.equal(scheduler.nextScanAt(), null);
+    await timers.advance(24 * 60 * 60 * 1_000);
+    assert.equal(calls.length, 1);
+    await scheduler.stop();
+  });
+
+  it("scans after an order deadline once, then returns to idle", async () => {
+    const timers = new ManualTimers();
+    const calls: Array<{ at: number; reason: string }> = [];
+    const deadlines: number[] = [];
+    const scheduler = onDemandScheduler({ timers, calls, deadlines });
+    scheduler.start();
+    await flush();
+    await timers.advance(1_000);
+    deadlines.push(START + 300_000);
+    scheduler.refreshSchedule();
+    assert.equal(timers.nextAt, START + 300_000);
+    for (let i = 0; i < 10; i += 1) scheduler.refreshSchedule();
+    assert.equal(timers.size, 1);
+    await timers.advance(299_000);
+    assert.deepEqual(calls.map(call => call.reason), ["startup", "scheduled"]);
+    assert.equal(timers.size, 0);
+    await timers.advance(60 * 60 * 1_000);
+    assert.equal(calls.length, 2);
+    await scheduler.stop();
+  });
+
+  it("lets a customer check run immediately, respects the minimum interval and keeps the deadline scan", async () => {
+    const timers = new ManualTimers();
+    const calls: Array<{ at: number; reason: string }> = [];
+    const deadlines = [START + 120_000];
+    const scheduler = onDemandScheduler({ timers, calls, deadlines, minimum: 10_000 });
+    scheduler.start();
+    await flush();
+    await timers.advance(20_000);
+    await scheduler.trigger("checkout_check");
+    assert.equal(calls.at(-1)?.at, START + 20_000);
+    assert.equal(timers.nextAt, START + 120_000);
+    await timers.advance(5_000);
+    const early = scheduler.trigger("checkout_check");
+    assert.equal(calls.length, 2);
+    await timers.advance(5_000);
+    await early;
+    assert.deepEqual(calls.map(call => call.at), [START, START + 20_000, START + 30_000]);
+    await timers.advance(90_000);
+    assert.equal(calls.length, 4);
+    assert.equal(timers.size, 0);
+    await scheduler.stop();
+  });
+
+  it("keeps a customer check's reason when the minimum interval delays it", async () => {
+    const timers = new ManualTimers();
+    const calls: Array<{ at: number; reason: string }> = [];
+    const scheduler = onDemandScheduler({ timers, calls, deadlines: [], minimum: 8_000 });
+    scheduler.start();
+    await flush();
+    await timers.advance(3_000);
+    const check = scheduler.trigger("checkout_check");
+    assert.equal(calls.length, 1);
+    await timers.advance(5_000);
+    await check;
+    assert.deepEqual(calls.at(-1), { at: START + 8_000, reason: "checkout_check" });
+    await scheduler.stop();
+  });
+
+  it("still continues partial scans and retries failures while idle", async () => {
+    const timers = new ManualTimers();
+    const calls: Array<{ at: number; reason: string }> = [];
+    const scheduler = onDemandScheduler({ timers, calls, deadlines: [], outcomes: [
+      result({ status: "PARTIAL", normalCompleted: false, errorCode: "request_budget_exhausted" }),
+      result({ status: "FAILED", normalCompleted: false, errorCode: "remote_rate_limited", retryable: true }),
+    ] });
+    scheduler.start();
+    await flush();
+    // On demand, a continuation is spaced from the previous request rather than sent immediately.
+    await timers.advance(0);
+    assert.equal(calls.length, 1);
+    assert.equal(timers.nextAt, START + 5_000);
+    await timers.advance(5_000);
+    assert.equal(calls.length, 2);
+    assert.equal(scheduler.health().lastErrorCode, "remote_rate_limited");
+    assert.equal(timers.nextAt, START + 35_000);
+    await timers.advance(30_000);
+    assert.equal(calls.length, 3);
+    assert.equal(scheduler.health().state, "healthy");
+    assert.equal(timers.size, 0);
+    await scheduler.stop();
+  });
+
+  it("bounds rate-limit backoff at thirty minutes without Retry-After", async () => {
+    const timers = new ManualTimers();
+    const calls: Array<{ at: number; reason: string }> = [];
+    const limited = () => result({ status: "FAILED", normalCompleted: false, errorCode: "remote_rate_limited", retryable: true });
+    const scheduler = onDemandScheduler({ timers, calls, deadlines: [], outcomes: Array.from({ length: 12 }, limited) });
+    scheduler.start();
+    await flush();
+    for (let i = 0; i < 11; i += 1) await timers.advance(timers.nextAt! - timers.now);
+    assert.equal(calls.length, 12);
+    assert.equal(timers.nextAt! - timers.now, 30 * 60 * 1_000);
+    await scheduler.stop();
+  });
+});

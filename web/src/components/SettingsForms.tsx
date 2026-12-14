@@ -10,7 +10,7 @@ import {
 } from "react";
 import { onlineManager, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Save } from "lucide-react";
-import { PROVIDER_TIMING_DEFAULTS } from "../../../src/shared/provider-defaults";
+import { CHECKOUT_VERIFICATION_DEFAULTS, PROVIDER_TIMING_DEFAULTS } from "../../../src/shared/provider-defaults";
 import {
   ApiError,
   api,
@@ -236,6 +236,12 @@ export function SettingsEditor({
   useEffect(() => {
     if (section === "display") draft.onChange();
   }, [chartType, section]);
+  const [scanMode, setScanMode] = useState<"scheduled" | "on_demand">(
+    initialSettings.collection_policy?.scan_mode ?? "scheduled",
+  );
+  useEffect(() => {
+    if (section === "collection-policy") draft.onChange();
+  }, [scanMode, section]);
   const mounted = useRef(false);
   const localFeedback = useSuccessToast();
   // A parent that remounts this editor after saving keeps the same toast owner.
@@ -314,6 +320,8 @@ export function SettingsEditor({
       safety_lag_seconds: PROVIDER_TIMING_DEFAULTS.safetyLagSeconds,
       maximum_success_age_seconds:
         PROVIDER_TIMING_DEFAULTS.maximumSuccessAgeSeconds,
+      checkout_retry_interval_seconds: CHECKOUT_VERIFICATION_DEFAULTS.retryIntervalSeconds,
+      checkout_max_retries: CHECKOUT_VERIFICATION_DEFAULTS.maximumRetries,
     };
     for (const [name, value] of Object.entries(values)) {
       const input = draft.form.current?.elements.namedItem(name);
@@ -335,6 +343,51 @@ export function SettingsEditor({
         采用推荐值
       </Button>
 
+      <Field orientation="vertical" className="col-span-full" data-invalid={!!fieldErrors.scan_mode}>
+        <FieldLabel id={formId + "-scan-mode-label"}>查账模式</FieldLabel>
+        <FieldContent className="min-w-0">
+          <input type="hidden" name="scan_mode" value={scanMode} />
+          <ToggleGroup data-settings-scan-mode variant="outline" value={[scanMode]}
+            aria-labelledby={formId + "-scan-mode-label"}
+            aria-describedby={formId + "-scan-mode-hint"}
+            className="w-full max-w-full flex-wrap items-stretch max-md:w-fit"
+            onValueChange={values => {
+              const value = values[0];
+              if (value !== "scheduled" && value !== "on_demand") return;
+              setScanMode(value);
+              setSavedMessage("");
+              save.reset();
+            }}>
+            {([["on_demand", "按需查账"], ["scheduled", "定时查账"]] as const).map(([value, label]) =>
+              <ToggleGroupItem key={value} value={value} type="button" disabled={save.isPending}
+                className="h-auto min-h-8 min-w-0 flex-[1_1_6rem] whitespace-normal py-2 max-md:flex-[0_1_auto] max-md:py-1">{label}</ToggleGroupItem>)}
+          </ToggleGroup>
+          <FieldDescription id={formId + "-scan-mode-hint"}>
+            {scanMode === "on_demand"
+              ? "没有订单时不查账；有未付款订单时按常规查账间隔低频查账。顾客点击“我已完成付款”或商城主动核实时立即查账，未到账会持续确认直到到账或订单到期；订单到期后补查两次（到期时和 10 分钟后）。"
+              : "按常规或活跃间隔持续查询支付宝账单，请求量较大。"}
+          </FieldDescription>
+          {fieldErrors.scan_mode && <FieldError>{fieldErrors.scan_mode}</FieldError>}
+        </FieldContent>
+      </Field>
+      <NumberField
+        name="checkout_retry_interval_seconds"
+        error={fieldErrors.checkout_retry_interval_seconds}
+        label="快速重试间隔（秒）"
+        value={initialSettings.collection_policy?.checkout_retry_interval_seconds ?? CHECKOUT_VERIFICATION_DEFAULTS.retryIntervalSeconds}
+        min={5}
+        max={300}
+        hint="仅按需查账：主动查账后仍未到账时的重查间隔。首次重查只等查账延迟加 2 秒。"
+      />
+      <NumberField
+        name="checkout_max_retries"
+        error={fieldErrors.checkout_max_retries}
+        label="快速重试次数"
+        value={initialSettings.collection_policy?.checkout_max_retries ?? CHECKOUT_VERIFICATION_DEFAULTS.maximumRetries}
+        min={0}
+        max={10}
+        hint="仅按需查账：按上方间隔快速重查的次数；之后改为 30 秒、每 60 秒继续确认，直到到账或订单到期。"
+      />
       <NumberField
         name="timeout_milliseconds"
         error={fieldErrors.timeout_milliseconds}
@@ -402,7 +455,7 @@ export function SettingsEditor({
         }
         min={10}
         max={86400}
-        hint="超过有效时限未成功查账的账号将暂停接收新订单，其未付款收银台暂不可用。网站仍可使用已配置的其他就绪账号。"
+        hint="定时查账：超过有效时限未成功查账的账号将暂停接收新订单，其未付款收银台暂不可用。网站仍可使用已配置的其他就绪账号。按需查账时空闲账号不受此限制，仅在查账出错时暂停。"
       />
     </FieldGroup>
   );
@@ -635,10 +688,16 @@ async function saveSettings(
     if (minimum > active) throw new SettingsInputError("minimum_scan_interval_seconds", "最小查账间隔不能大于活跃查账间隔。");
     if (active > normal) throw new SettingsInputError("active_scan_interval_seconds", "活跃查账间隔不能大于常规查账间隔。");
     if (maximumAge < normal * 2) throw new SettingsInputError("maximum_success_age_seconds", "查账有效时限至少要是常规查账间隔的两倍。");
+    const scanMode = text("scan_mode");
+    if (scanMode !== "scheduled" && scanMode !== "on_demand") throw new SettingsInputError("scan_mode", "请选择查账模式。");
+    const retryInterval = integer("checkout_retry_interval_seconds"), maxRetries = integer("checkout_max_retries");
+    if (retryInterval < 5 || retryInterval > 300) throw new SettingsInputError("checkout_retry_interval_seconds", "快速重试间隔须为 5～300 秒。");
+    if (maxRetries < 0 || maxRetries > 10) throw new SettingsInputError("checkout_max_retries", "快速重试次数须为 0～10。");
     return (await result(api.updateCollectionPolicy({ body: {
       revision, timeout_milliseconds: integer("timeout_milliseconds"), scan_interval_seconds: normal,
       active_scan_interval_seconds: active, minimum_scan_interval_seconds: minimum,
       safety_lag_seconds: integer("safety_lag_seconds"), maximum_success_age_seconds: maximumAge,
+      scan_mode: scanMode, checkout_retry_interval_seconds: retryInterval, checkout_max_retries: maxRetries,
     } }))).data;
   }
   if (section === "display") {

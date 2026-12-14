@@ -5039,4 +5039,16 @@ export const migrations: readonly Migration[] = [
   { version: 42, name: "epay_notification_protocols", sql: EPAY_WEBHOOK_SCHEMA_SQL },
   { version: 43, name: "bounded_ingest_history", sql: INGEST_RETENTION_SCHEMA_SQL },
   { version: 44, name: "review_and_reconfirm_disputed_orders", sql: DISPUTE_RECONFIRMATION_SCHEMA_SQL },
+  {
+    version: 45,
+    name: "on_demand_ledger_scan_mode",
+    sql: `
+      ALTER TABLE runtime_configuration ADD COLUMN provider_scan_mode TEXT NOT NULL DEFAULT 'SCHEDULED'
+        CHECK (provider_scan_mode IN ('SCHEDULED', 'ON_DEMAND'));
+      ALTER TABLE runtime_configuration ADD COLUMN checkout_verification_retry_milliseconds INTEGER NOT NULL DEFAULT 15000
+        CHECK (checkout_verification_retry_milliseconds BETWEEN 5000 AND 300000);
+      ALTER TABLE runtime_configuration ADD COLUMN checkout_verification_max_retries INTEGER NOT NULL DEFAULT 3
+        CHECK (checkout_verification_max_retries BETWEEN 0 AND 10);
+    `,
+  },
 ] as const;

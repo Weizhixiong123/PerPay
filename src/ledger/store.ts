@@ -85,6 +85,10 @@ const DEFAULT_RETRY_INTERVAL_MILLISECONDS = 10 * 1_000;
 const PAGINATION_VARIANT_RETRY_MAXIMUM_MILLISECONDS = 5 * 1_000;
 const NON_RETRYABLE_COOLDOWN_MILLISECONDS = 15 * 60 * 1_000;
 const MAXIMUM_RETRY_DELAY_MILLISECONDS = 24 * 60 * 60 * 1_000;
+// Provider throttling: back off at least a minute, and recover automatically
+// within half an hour unless the provider explicitly asks for longer.
+export const RATE_LIMIT_MINIMUM_COOLDOWN_MILLISECONDS = 60 * 1_000;
+export const RATE_LIMIT_MAXIMUM_BACKOFF_MILLISECONDS = 30 * 60 * 1_000;
 
 interface IngestRunRow {
   readonly ingest_run_id: string;
@@ -3050,12 +3054,16 @@ function recordIngestScheduleFailure(
     Number.MAX_SAFE_INTEGER,
     (existing?.consecutiveFailures ?? 0) + 1,
   );
-  const baseDelay = input.retryable
-    ? input.intervalMilliseconds
-    : NON_RETRYABLE_COOLDOWN_MILLISECONDS;
+  const rateLimited = input.retryable && input.errorCode === "remote_rate_limited";
+  // An explicit Retry-After is authoritative; without one, wait at least a minute.
+  const baseDelay = !input.retryable
+    ? NON_RETRYABLE_COOLDOWN_MILLISECONDS
+    : rateLimited && input.retryAfterSeconds === null
+      ? Math.max(input.intervalMilliseconds, RATE_LIMIT_MINIMUM_COOLDOWN_MILLISECONDS)
+      : input.intervalMilliseconds;
   const exponentialDelay = input.retryable
     ? Math.min(
-        MAXIMUM_RETRY_DELAY_MILLISECONDS,
+        rateLimited ? Math.max(baseDelay, RATE_LIMIT_MAXIMUM_BACKOFF_MILLISECONDS) : MAXIMUM_RETRY_DELAY_MILLISECONDS,
         baseDelay * 2 ** Math.min(30, consecutiveFailures - 1),
       )
     : baseDelay;

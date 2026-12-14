@@ -1656,6 +1656,9 @@ export type CollectionPolicyRequest = {
     minimum_scan_interval_seconds: number;
     safety_lag_seconds: number;
     maximum_success_age_seconds: number;
+    scan_mode?: 'scheduled' | 'on_demand';
+    checkout_retry_interval_seconds?: number;
+    checkout_max_retries?: number;
 };
 export type SiteEpayConfiguration = {
     client_id: string;

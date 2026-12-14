@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { CheckoutVerifier } from "../src/runtime/checkout-verification.ts";
+import { CHECKOUT_VERIFICATION_CAPACITY, CheckoutVerifier } from "../src/runtime/checkout-verification.ts";
 import type { LedgerScanResult } from "../src/ledger/service.ts";
 import type { LedgerIngestScheduler } from "../src/ledger/scheduler.ts";
 const result = (status: LedgerScanResult["status"] = "COMPLETED") =>
@@ -101,20 +101,20 @@ describe("checkout verification capacity", () => {
         health: () => ({ inFlight: false }), nextRunAt: () => null,
       } as unknown as LedgerIngestScheduler;
       const verifier = new CheckoutVerifier(() => now);
-      for (let index = 0; index < 256; index++) {
+      for (let index = 0; index < CHECKOUT_VERIFICATION_CAPACITY; index++) {
         verifier.request("order-" + index, scheduler, async () => {}, () => true);
         await setImmediate();
         now++;
       }
       assert.equal(verifier.get("order-0")?.state, terminal);
-      const recentId = verifier.get("order-255")?.id;
-      const next = verifier.request("order-256", scheduler, async () => {}, () => true);
+      const recentId = verifier.get(`order-${CHECKOUT_VERIFICATION_CAPACITY - 1}`)?.id;
+      const next = verifier.request(`order-${CHECKOUT_VERIFICATION_CAPACITY}`, scheduler, async () => {}, () => true);
       assert.ok(next.id);
       assert.equal(verifier.get("order-0"), undefined);
       assert.equal(verifier.get("order-1")?.state, terminal);
-      assert.equal(verifier.request("order-255", scheduler, async () => {}, () => true).id, recentId);
+      assert.equal(verifier.request(`order-${CHECKOUT_VERIFICATION_CAPACITY - 1}`, scheduler, async () => {}, () => true).id, recentId);
       await setImmediate();
-      assert.equal(verifier.get("order-256")?.state, terminal);
+      assert.equal(verifier.get(`order-${CHECKOUT_VERIFICATION_CAPACITY}`)?.state, terminal);
     });
   }
 
@@ -130,7 +130,7 @@ describe("checkout verification capacity", () => {
     } as unknown as LedgerIngestScheduler;
     const verifier = new CheckoutVerifier(() => 1000);
     const first = verifier.request("active", active, async () => {}, () => true);
-    for (let index = 0; index < 255; index++) {
+    for (let index = 0; index < CHECKOUT_VERIFICATION_CAPACITY - 1; index++) {
       verifier.request("done-" + index, completed, async () => {}, () => true);
       await setImmediate();
     }
@@ -150,7 +150,7 @@ describe("checkout verification capacity", () => {
       trigger: () => scan.promise, health: () => ({ inFlight: true }), nextRunAt: () => null,
     } as unknown as LedgerIngestScheduler;
     const verifier = new CheckoutVerifier(() => 1000);
-    for (let index = 0; index < 256; index++) verifier.request("active-" + index, scheduler, async () => {}, () => true);
+    for (let index = 0; index < CHECKOUT_VERIFICATION_CAPACITY; index++) verifier.request("active-" + index, scheduler, async () => {}, () => true);
     assert.throws(() => verifier.request("overflow", scheduler, async () => {}, () => true), /capacity exceeded/);
     const firstId = verifier.get("active-0")?.id;
     assert.equal(verifier.request("active-0", scheduler, async () => {}, () => true).id, firstId);
@@ -159,5 +159,96 @@ describe("checkout verification capacity", () => {
     assert.ok(verifier.request("overflow", scheduler, async () => {}, () => true).id);
     await setImmediate();
     assert.equal(verifier.get("overflow")?.state, "COMPLETED");
+  });
+});
+
+describe("on-demand checkout confirmation", () => {
+  function harness(paidAfterChecks: number | null, expiresAfterChecks: number | null = null) {
+    let now = 1_000_000, checks = 0;
+    const sleeps: number[] = [];
+    const scheduler = {
+      trigger: async () => { checks++; return result(); },
+      health: () => ({ inFlight: false }),
+      nextRunAt: () => null,
+    } as unknown as LedgerIngestScheduler;
+    const verifier = new CheckoutVerifier(() => now, async (milliseconds) => {
+      sleeps.push(milliseconds);
+      now += milliseconds;
+    });
+    const retry = {
+      firstRetryDelayMilliseconds: 12_000,
+      retryIntervalMilliseconds: 15_000,
+      maximumRetries: 3,
+      settled: () => (paidAfterChecks !== null && checks >= paidAfterChecks) ||
+        (expiresAfterChecks !== null && checks >= expiresAfterChecks),
+    };
+    return { verifier, scheduler, retry, sleeps, checks: () => checks };
+  }
+  const settle = async () => { for (let i = 0; i < 400; i += 1) await setImmediate(); };
+
+  it("re-checks first after the safety lag, then backs off and keeps confirming until the order ends", async () => {
+    const h = harness(null, 8);
+    h.verifier.request("order-r", h.scheduler, async () => undefined, () => true, h.retry);
+    await settle();
+    assert.equal(h.checks(), 8);
+    assert.deepEqual(h.sleeps, [12_000, 15_000, 15_000, 30_000, 60_000, 60_000, 60_000]);
+    assert.equal(h.verifier.get("order-r")?.state, "COMPLETED");
+  });
+
+  it("times the first re-check from the click, not from when the first check finished", async () => {
+    let now = 1_000_000, checks = 0;
+    const sleeps: number[] = [];
+    const scheduler = {
+      trigger: async () => { checks++; now += 1_500; return result(); },
+      health: () => ({ inFlight: false }),
+      nextRunAt: () => null,
+    } as unknown as LedgerIngestScheduler;
+    const verifier = new CheckoutVerifier(() => now, async (milliseconds) => { sleeps.push(milliseconds); now += milliseconds; });
+    verifier.request("order-c", scheduler, async () => undefined, () => true,
+      { firstRetryDelayMilliseconds: 3_000, retryIntervalMilliseconds: 15_000, maximumRetries: 3, settled: () => checks >= 2 });
+    await settle();
+    assert.equal(checks, 2);
+    assert.deepEqual(sleeps, [1_500]);
+  });
+
+  it("stops as soon as the payment is confirmed", async () => {
+    const h = harness(2);
+    h.verifier.request("order-s", h.scheduler, async () => undefined, () => true, h.retry);
+    await settle();
+    assert.equal(h.checks(), 2);
+    assert.deepEqual(h.sleeps, [12_000]);
+    assert.equal(h.verifier.get("order-s")?.state, "COMPLETED");
+  });
+
+  it("reports the wait and coalesces repeated clicks while confirming", async () => {
+    const h = harness(null);
+    let release!: () => void;
+    const verifier = new CheckoutVerifier(() => 1_000_000, () => new Promise<void>(resolve => { release = resolve; }));
+    const first = verifier.request("order-w", h.scheduler, async () => undefined, () => true, h.retry);
+    for (let i = 0; i < 10; i += 1) await setImmediate();
+    const waiting = verifier.get("order-w");
+    assert.equal(waiting?.state, "WAITING");
+    assert.equal(waiting?.retry_after_seconds, 12);
+    assert.equal(verifier.request("order-w", h.scheduler, async () => undefined, () => true, h.retry).id, first.id);
+    assert.equal(h.checks(), 1);
+    release();
+  });
+
+  it("stops confirming when the runtime changes", async () => {
+    const h = harness(null);
+    let current = true;
+    const verifier = new CheckoutVerifier(() => 1_000_000, async () => { current = false; });
+    verifier.request("order-x", h.scheduler, async () => undefined, () => current, h.retry);
+    await settle();
+    assert.equal(h.checks(), 1);
+    assert.equal(verifier.get("order-x")?.state, "FAILED");
+  });
+
+  it("does not retry without a policy (scheduled mode)", async () => {
+    const h = harness(null);
+    h.verifier.request("order-n", h.scheduler, async () => undefined, () => true);
+    await settle();
+    assert.equal(h.checks(), 1);
+    assert.deepEqual(h.sleeps, []);
   });
 });
