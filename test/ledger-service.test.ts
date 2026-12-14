@@ -793,21 +793,22 @@ describe("LedgerIngestService", () => {
     });
   });
 
-  it("on demand, reads a customer's check up to two seconds ago and later scans re-read the tail safely", async () => {
+  it("on demand, reads up to one second ago and later scans re-read the tail safely", async () => {
     await withDatabase(async ({ store }) => {
       const empty = () => new ScriptedProvider([providerPage(1, 1, 0, false, [])]);
       const scan = (at: number, reason: string) =>
         serviceFor(empty(), store, { maxRequestsPerRun: 4, safetyLagMilliseconds: 10_000, clock: () => at, onDemand: true }).run(reason);
       assert.equal((await scan(NOW, "startup")).status, "COMPLETED");
-      assert.equal(store.getCursor("primary", "NORMAL")?.windowEnd, "2026-08-14 11:59:50");
+      assert.equal(store.getCursor("primary", "NORMAL")?.windowEnd, "2026-08-14 11:59:59");
       const check = await scan(NOW + 5_000, "checkout_check");
       assert.equal(check.status, "COMPLETED");
       assert.equal(check.normalCompleted, true);
-      assert.equal(store.getRun(check.ingestRunId!)?.windowEnd, "2026-08-14 12:00:03");
-      // A regular scan keeps the full safety lag; it re-reads behind the newer cursor without error.
+      assert.equal(store.getRun(check.ingestRunId!)?.windowEnd, "2026-08-14 12:00:04");
+      // Background scans on demand use the same short lag and re-read the overlap.
       const regular = await scan(NOW + 6_000, "scheduled");
       assert.notEqual(regular.status, "FAILED");
-      assert.equal(store.getRun(regular.ingestRunId!)?.windowEnd, "2026-08-14 11:59:56");
+      assert.equal(store.getRun(regular.ingestRunId!)?.windowEnd, "2026-08-14 12:00:05");
+      assert.ok(store.getRun(regular.ingestRunId!)!.windowStart <= "2026-08-14 12:00:00");
       // Scheduled mode keeps the full lag even for customer checks.
       const scheduled = await serviceFor(empty(), store, { maxRequestsPerRun: 4, safetyLagMilliseconds: 10_000, clock: () => NOW + 20_000 }).run("checkout_check");
       assert.equal(store.getRun(scheduled.ingestRunId!)?.windowEnd, "2026-08-14 12:00:10");

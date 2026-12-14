@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { CHECKOUT_VERIFICATION_CAPACITY, CheckoutVerifier } from "../src/runtime/checkout-verification.ts";
+import { CHECKOUT_BURST_DELAYS_MILLISECONDS, CHECKOUT_NUDGE_SPACING_MILLISECONDS, CHECKOUT_VERIFICATION_CAPACITY, CheckoutVerifier } from "../src/runtime/checkout-verification.ts";
 import type { LedgerScanResult } from "../src/ledger/service.ts";
 import type { LedgerIngestScheduler } from "../src/ledger/scheduler.ts";
 const result = (status: LedgerScanResult["status"] = "COMPLETED") =>
@@ -176,7 +176,7 @@ describe("on-demand checkout confirmation", () => {
       now += milliseconds;
     });
     const retry = {
-      firstRetryDelayMilliseconds: 12_000,
+      burstDelaysMilliseconds: CHECKOUT_BURST_DELAYS_MILLISECONDS,
       retryIntervalMilliseconds: 15_000,
       maximumRetries: 3,
       settled: () => (paidAfterChecks !== null && checks >= paidAfterChecks) ||
@@ -186,29 +186,13 @@ describe("on-demand checkout confirmation", () => {
   }
   const settle = async () => { for (let i = 0; i < 400; i += 1) await setImmediate(); };
 
-  it("re-checks first after the safety lag, then backs off and keeps confirming until the order ends", async () => {
-    const h = harness(null, 8);
+  it("re-checks in a quick burst, then backs off and keeps confirming until the order ends", async () => {
+    const h = harness(null, 11);
     h.verifier.request("order-r", h.scheduler, async () => undefined, () => true, h.retry);
     await settle();
-    assert.equal(h.checks(), 8);
-    assert.deepEqual(h.sleeps, [12_000, 15_000, 15_000, 30_000, 60_000, 60_000, 60_000]);
+    assert.equal(h.checks(), 11);
+    assert.deepEqual(h.sleeps, [1_000, 2_000, 3_000, 15_000, 15_000, 15_000, 30_000, 60_000, 60_000, 60_000]);
     assert.equal(h.verifier.get("order-r")?.state, "COMPLETED");
-  });
-
-  it("times the first re-check from the click, not from when the first check finished", async () => {
-    let now = 1_000_000, checks = 0;
-    const sleeps: number[] = [];
-    const scheduler = {
-      trigger: async () => { checks++; now += 1_500; return result(); },
-      health: () => ({ inFlight: false }),
-      nextRunAt: () => null,
-    } as unknown as LedgerIngestScheduler;
-    const verifier = new CheckoutVerifier(() => now, async (milliseconds) => { sleeps.push(milliseconds); now += milliseconds; });
-    verifier.request("order-c", scheduler, async () => undefined, () => true,
-      { firstRetryDelayMilliseconds: 3_000, retryIntervalMilliseconds: 15_000, maximumRetries: 3, settled: () => checks >= 2 });
-    await settle();
-    assert.equal(checks, 2);
-    assert.deepEqual(sleeps, [1_500]);
   });
 
   it("stops as soon as the payment is confirmed", async () => {
@@ -216,7 +200,7 @@ describe("on-demand checkout confirmation", () => {
     h.verifier.request("order-s", h.scheduler, async () => undefined, () => true, h.retry);
     await settle();
     assert.equal(h.checks(), 2);
-    assert.deepEqual(h.sleeps, [12_000]);
+    assert.deepEqual(h.sleeps, [1_000]);
     assert.equal(h.verifier.get("order-s")?.state, "COMPLETED");
   });
 
@@ -228,10 +212,45 @@ describe("on-demand checkout confirmation", () => {
     for (let i = 0; i < 10; i += 1) await setImmediate();
     const waiting = verifier.get("order-w");
     assert.equal(waiting?.state, "WAITING");
-    assert.equal(waiting?.retry_after_seconds, 12);
+    assert.equal(waiting?.retry_after_seconds, 1);
     assert.equal(verifier.request("order-w", h.scheduler, async () => undefined, () => true, h.retry).id, first.id);
     assert.equal(h.checks(), 1);
     release();
+  });
+
+  it("checks at once and restarts the burst when the customer returns during a long wait", async () => {
+    let now = 1_000_000, checks = 0;
+    const waits: { milliseconds: number; resolve: () => void }[] = [];
+    const scheduler = {
+      trigger: async () => { checks++; return result(); },
+      health: () => ({ inFlight: false }),
+      nextRunAt: () => null,
+    } as unknown as LedgerIngestScheduler;
+    const verifier = new CheckoutVerifier(() => now,
+      (milliseconds) => new Promise<void>(resolve => { waits.push({ milliseconds, resolve }); }));
+    const retry = { burstDelaysMilliseconds: CHECKOUT_BURST_DELAYS_MILLISECONDS, retryIntervalMilliseconds: 15_000, maximumRetries: 3, settled: () => false };
+    const first = verifier.request("order-n", scheduler, async () => undefined, () => true, retry);
+    await settle();
+    // Let the burst run out: the next wait is the 15-second retry interval.
+    for (const expected of [1_000, 2_000, 3_000]) {
+      assert.equal(waits.at(-1)?.milliseconds, expected);
+      now += expected;
+      waits.at(-1)!.resolve();
+      await settle();
+    }
+    assert.equal(waits.at(-1)?.milliseconds, 15_000);
+    assert.equal(checks, 4);
+    now += 6_000;
+    assert.equal(verifier.request("order-n", scheduler, async () => undefined, () => true, retry).id, first.id);
+    await settle();
+    assert.equal(checks, 5);
+    assert.equal(waits.at(-1)?.milliseconds, 1_000);
+    // A second return within the nudge spacing does not add requests.
+    now += 1_000;
+    verifier.request("order-n", scheduler, async () => undefined, () => true, retry);
+    await settle();
+    assert.equal(checks, 5);
+    assert.ok(CHECKOUT_NUDGE_SPACING_MILLISECONDS > 1_000);
   });
 
   it("stops confirming when the runtime changes", async () => {

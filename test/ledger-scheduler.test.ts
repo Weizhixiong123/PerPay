@@ -424,7 +424,7 @@ describe("on-demand ledger scheduler", () => {
     await scheduler.stop();
   });
 
-  it("lets a customer check run immediately, respects the minimum interval and keeps the deadline scan", async () => {
+  it("lets a customer check run within a second, keeps the minimum interval for others and keeps the deadline scan", async () => {
     const timers = new ManualTimers();
     const calls: Array<{ at: number; reason: string }> = [];
     const deadlines = [START + 120_000];
@@ -435,30 +435,53 @@ describe("on-demand ledger scheduler", () => {
     await scheduler.trigger("checkout_check");
     assert.equal(calls.at(-1)?.at, START + 20_000);
     assert.equal(timers.nextAt, START + 120_000);
-    await timers.advance(5_000);
+    // Never back to back: a customer check keeps one second after the last request.
+    await timers.advance(500);
     const early = scheduler.trigger("checkout_check");
     assert.equal(calls.length, 2);
-    await timers.advance(5_000);
+    await timers.advance(500);
     await early;
-    assert.deepEqual(calls.map(call => call.at), [START, START + 20_000, START + 30_000]);
-    await timers.advance(90_000);
-    assert.equal(calls.length, 4);
+    assert.deepEqual(calls.at(-1), { at: START + 21_000, reason: "checkout_check" });
+    // Other triggers still wait out the minimum interval.
+    await timers.advance(2_000);
+    const manual = scheduler.trigger("manual");
+    assert.equal(calls.length, 3);
+    await timers.advance(8_000);
+    await manual;
+    assert.deepEqual(calls.map(call => call.at), [START, START + 20_000, START + 21_000, START + 31_000]);
+    await timers.advance(89_000);
+    assert.equal(calls.length, 5);
     assert.equal(timers.size, 0);
     await scheduler.stop();
   });
 
-  it("keeps a customer check's reason when the minimum interval delays it", async () => {
+  it("keeps a customer check's reason when the spacing delays it", async () => {
     const timers = new ManualTimers();
     const calls: Array<{ at: number; reason: string }> = [];
     const scheduler = onDemandScheduler({ timers, calls, deadlines: [], minimum: 8_000 });
     scheduler.start();
     await flush();
-    await timers.advance(3_000);
+    await timers.advance(300);
     const check = scheduler.trigger("checkout_check");
     assert.equal(calls.length, 1);
-    await timers.advance(5_000);
+    await timers.advance(700);
     await check;
-    assert.deepEqual(calls.at(-1), { at: START + 8_000, reason: "checkout_check" });
+    assert.deepEqual(calls.at(-1), { at: START + 1_000, reason: "checkout_check" });
+    await scheduler.stop();
+  });
+
+  it("runs a customer check ahead of a pending continuation", async () => {
+    const timers = new ManualTimers();
+    const calls: Array<{ at: number; reason: string }> = [];
+    const scheduler = onDemandScheduler({ timers, calls, deadlines: [], minimum: 5_000, outcomes: [
+      result({ status: "PARTIAL", normalCompleted: true, errorCode: "compensation_continuation" }),
+    ] });
+    scheduler.start();
+    await flush();
+    assert.equal(timers.nextAt, START + 5_000);
+    await timers.advance(1_500);
+    await scheduler.trigger("checkout_check");
+    assert.deepEqual(calls.at(-1), { at: START + 1_500, reason: "checkout_check" });
     await scheduler.stop();
   });
 

@@ -36,12 +36,12 @@ const COMPENSATION_1D_LOOKBACK_MILLISECONDS = 7 * 24 * 60 * 60 * 1000;
 const ON_DEMAND_COMPENSATION_10M_INTERVAL_MILLISECONDS = COMPENSATION_10M_LOOKBACK_MILLISECONDS;
 const ON_DEMAND_SETTLED_NORMAL_GAP_MILLISECONDS = 30 * 1000;
 /**
- * On demand, a customer's payment check reads up to two seconds ago instead of
- * the full safety lag, so a payment made just before the click is found by the
- * first scan. A record not yet visible is not lost: every later normal scan
- * re-reads the overlap before the cursor end.
+ * On demand, every scan reads up to one second ago instead of the full safety
+ * lag (the bill has whole-second times), so a payment is found by the first
+ * scan after it. A record not yet visible is not lost: every later normal scan
+ * re-reads the overlap before the cursor end, and compensation sweeps follow.
  */
-export const CHECKOUT_SAFETY_LAG_MILLISECONDS = 2 * 1000;
+export const ON_DEMAND_SAFETY_LAG_MILLISECONDS = 1000;
 export const CHECKOUT_SCAN_REASON = "checkout_check";
 
 /** Keeps ordinary scans bounded when a short poll interval is configured. */
@@ -173,9 +173,15 @@ export class LedgerIngestService {
     scanIntervalMilliseconds: number,
   ): boolean {
     const next = chooseWindow(normalCursor, compensationCursor, now, this.#windowMilliseconds,
-      this.#safetyLagMilliseconds, scanIntervalMilliseconds, this.#initialWindowStartMilliseconds,
+      this.#effectiveSafetyLagMilliseconds(), scanIntervalMilliseconds, this.#initialWindowStartMilliseconds,
       this.#store.getCompensationState(this.#providerAccountKey), true);
     return next !== null && next.scanKind !== "NORMAL";
+  }
+
+  #effectiveSafetyLagMilliseconds(): number {
+    return this.#onDemand
+      ? Math.min(this.#safetyLagMilliseconds, ON_DEMAND_SAFETY_LAG_MILLISECONDS)
+      : this.#safetyLagMilliseconds;
   }
 
   /** Repeated scheduler ticks share one provider scan rather than overlap. */
@@ -226,9 +232,7 @@ export class LedgerIngestService {
         };
       }
     }
-    const safetyLagMilliseconds = this.#onDemand && reason === CHECKOUT_SCAN_REASON
-      ? Math.min(this.#safetyLagMilliseconds, CHECKOUT_SAFETY_LAG_MILLISECONDS)
-      : this.#safetyLagMilliseconds;
+    const safetyLagMilliseconds = this.#effectiveSafetyLagMilliseconds();
     const scanIntervalMilliseconds = this.#getScanIntervalMilliseconds?.() ?? this.#scanIntervalMilliseconds;
     if (!Number.isSafeInteger(scanIntervalMilliseconds) || scanIntervalMilliseconds < 1_000 || scanIntervalMilliseconds > 3_600_000) {
       throw new RangeError("ledger scanner interval is invalid");
@@ -246,6 +250,8 @@ export class LedgerIngestService {
       this.#initialWindowStartMilliseconds,
       compensationState,
       this.#onDemand,
+      // A customer waiting on a payment gets the newest tail before any sweep.
+      this.#onDemand && reason === CHECKOUT_SCAN_REASON,
     );
     if (selected === null) {
       return emptyResult("SKIPPED", reason);
@@ -576,6 +582,7 @@ function chooseWindow(
   initialWindowStartMilliseconds?: number,
   compensationState: LedgerCompensationState | null = null,
   onDemand = false,
+  preferNormal = false,
 ): SelectedScanWindow | null {
   const endMilliseconds = now - safetyLagMilliseconds;
   if (!Number.isSafeInteger(endMilliseconds) || endMilliseconds <= 0) return null;
@@ -640,8 +647,8 @@ function chooseWindow(
     // otherwise resume the durable compensation segment tree.
     const normalDue = previousEnd === null ||
       endMilliseconds - previousEnd >= (onDemand ? ON_DEMAND_SETTLED_NORMAL_GAP_MILLISECONDS : scanIntervalMilliseconds);
-    const normalGetsTurn = normalDue &&
-      (normalCursor?.updatedAt ?? 0) <= compensationCursor.updatedAt;
+    const normalGetsTurn = (preferNormal && normalAvailable) || (normalDue &&
+      (normalCursor?.updatedAt ?? 0) <= compensationCursor.updatedAt);
     if (!normalGetsTurn) {
       return {
         window: { start: compensationCursor.windowStart, end: compensationCursor.windowEnd },
@@ -660,7 +667,7 @@ function chooseWindow(
   // still yield between requests so newly accumulated normal tails interleave.
   const normalTailOnly = normalGap <= windowMilliseconds;
   const canCompensate = normalCursor !== null && anchor !== null &&
-    compensationCursor?.complete !== false &&
+    compensationCursor?.complete !== false && !(preferNormal && normalAvailable) &&
     (onDemand
       ? !normalAvailable || normalGap < ON_DEMAND_SETTLED_NORMAL_GAP_MILLISECONDS
       : !normalAvailable || normalTailOnly);

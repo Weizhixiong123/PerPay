@@ -29,6 +29,12 @@ type LedgerScheduleKind = "normal" | "continuation" | "retry" | "manual" | "stor
  * seconds is still collected after the customer leaves.
  */
 const ON_DEMAND_CONTINUATION_SPACING_MILLISECONDS = 5_000;
+/**
+ * On demand, a customer's payment check need not wait out the minimum scan
+ * interval: it runs at least this long after the previous request finished
+ * (never back to back), and still honours provider cooldowns.
+ */
+export const CHECKOUT_MINIMUM_SPACING_MILLISECONDS = 1_000;
 
 export interface LedgerOnDemandPolicy {
   /** Earliest order deadline scan needed after `coveredFrom`, or null when none is pending. */
@@ -231,10 +237,16 @@ export class LedgerIngestScheduler {
     const completedAt = gate?.completedAt ?? this.#lastCompletedAt;
     const protectedUntil = Math.max(gate?.protectedUntil ?? 0, this.#scheduleKind === "retry" ? this.#nextRunAt ?? 0 : 0);
     const continuing = gate?.continuation ?? this.#scheduleKind === "continuation";
-    const earliest = Math.max(protectedUntil, continuing ? 0 : completedAt === null ? 0 : completedAt + this.#minimumIntervalMilliseconds);
-    if (this.#minimumIntervalMilliseconds > 0 && (earliest > now || (reason !== "scheduled" && this.#scheduleKind === "continuation" && this.#timer !== null))) {
+    // A customer check on demand only keeps a short spacing; it may run ahead of a
+    // pending continuation, which is rescheduled after it.
+    const checkout = this.#onDemand !== undefined && reason === CHECKOUT_SCAN_REASON;
+    const spacing = checkout
+      ? Math.min(this.#minimumIntervalMilliseconds, CHECKOUT_MINIMUM_SPACING_MILLISECONDS)
+      : this.#minimumIntervalMilliseconds;
+    const earliest = Math.max(protectedUntil, continuing && !checkout ? 0 : completedAt === null ? 0 : completedAt + spacing);
+    if (this.#minimumIntervalMilliseconds > 0 && (earliest > now || (!checkout && reason !== "scheduled" && this.#scheduleKind === "continuation" && this.#timer !== null))) {
       if (reason === CHECKOUT_SCAN_REASON) this.#deferredReason = reason;
-      if (this.#scheduleKind !== "continuation" || this.#timer === null) this.#scheduleAt(earliest, this.#readIntervalMilliseconds(), protectedUntil > now ? "retry" : "manual");
+      if (checkout ? this.#nextRunAt === null || this.#nextRunAt > earliest : this.#scheduleKind !== "continuation" || this.#timer === null) this.#scheduleAt(earliest, this.#readIntervalMilliseconds(), protectedUntil > now ? "retry" : "manual");
       return this.#waitForNextScan();
     }
     // A manual trigger is an explicit operator action. Cancel a pending

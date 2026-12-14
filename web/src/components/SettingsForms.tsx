@@ -377,7 +377,7 @@ export function SettingsEditor({
         value={initialSettings.collection_policy?.checkout_retry_interval_seconds ?? CHECKOUT_VERIFICATION_DEFAULTS.retryIntervalSeconds}
         min={5}
         max={300}
-        hint="仅按需查账：主动查账后仍未到账时的重查间隔。首次重查只等查账延迟加 2 秒。"
+        hint="仅按需查账：主动查账后先在 1、2、3 秒后快速重查，仍未到账时按此间隔重查。"
       />
       <NumberField
         name="checkout_max_retries"
@@ -386,7 +386,7 @@ export function SettingsEditor({
         value={initialSettings.collection_policy?.checkout_max_retries ?? CHECKOUT_VERIFICATION_DEFAULTS.maximumRetries}
         min={0}
         max={10}
-        hint="仅按需查账：按上方间隔快速重查的次数；之后改为 30 秒、每 60 秒继续确认，直到到账或订单到期。"
+        hint="仅按需查账：按上方间隔重查的次数；之后改为 30 秒、每 60 秒继续确认，直到到账或订单到期。"
       />
       <NumberField
         name="timeout_milliseconds"

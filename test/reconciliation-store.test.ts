@@ -852,16 +852,16 @@ describe("ledger cadence from durable orders", () => {
       assert.equal(policy.nextOnDemandDeadline(null), null);
       const unpaid = createOrder(orders, "deadline-unpaid", 1_000);
       const paid = createOrder(orders, "deadline-paid", 2_000);
-      // Open orders: poll at the normal interval (30s here) from the last covered scan.
-      assert.equal(policy.nextOnDemandDeadline(null), BASE_TIME + 30_000);
-      assert.equal(policy.nextOnDemandDeadline(BASE_TIME + 10_000), BASE_TIME + 40_000);
+      // Open orders: poll at the active interval (5s here) from the last covered scan.
+      assert.equal(policy.nextOnDemandDeadline(null), BASE_TIME + 5_000);
+      assert.equal(policy.nextOnDemandDeadline(BASE_TIME + 10_000), BASE_TIME + 15_000);
       assert.equal(policy.nextOnDemandDeadline(BASE_TIME - 60 * 60_000), BASE_TIME);
       const credit = recordCredit("deadline-paid-credit", paid.order.payableAmountCents, EVENT_TIME);
       now = BASE_TIME + 120_000;
       assert.equal(reconciliation.reconcileEntry(credit.ledgerEntryId, now).kind, "auto_settled");
-      // After the unpaid order ends: once its tail is visible (lag 10s + 2s), and again ten minutes later.
+      // After the unpaid order ends: once its tail is visible (on-demand lag 1s + 2s), and again ten minutes later.
       now = unpaid.order.expiresAt + 1;
-      const due = unpaid.order.expiresAt + 12_000;
+      const due = unpaid.order.expiresAt + 3_000;
       assert.equal(policy.nextOnDemandDeadline(now), due);
       assert.equal(policy.nextOnDemandDeadline(due), due + 10 * 60_000);
       assert.equal(policy.nextOnDemandDeadline(due + 10 * 60_000), null);

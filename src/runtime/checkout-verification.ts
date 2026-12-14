@@ -9,38 +9,48 @@ interface Entry {
   finishedAt: number | null;
   /** Set while waiting between on-demand retries. */
   retryAt: number | null;
+  /** Ends the current wait early (the customer is back on the checkout page). */
+  wake: (() => void) | null;
+  /** The next wait restarts the quick re-check burst. */
+  restartBurst: boolean;
+  lastNudgeAt: number;
 }
 
 /**
- * On-demand mode: once the customer reports a payment, keep confirming until
- * it is collected or the order ends. The first re-check waits only for the
- * scan safety lag; `maximumRetries` fast re-checks follow at the retry
- * interval, then the wait backs off to a minute until the order settles.
+ * On-demand mode: once the customer reports a payment (or returns to the
+ * checkout page), keep confirming until it is collected or the order ends.
+ * A short burst of re-checks covers the seconds the bill may take to show the
+ * payment; `maximumRetries` re-checks follow at the retry interval, then the
+ * wait backs off to a minute until the order settles.
  */
 export interface CheckoutRetryPolicy {
-  /** Delay from the customer's click to the first re-check: the check's safety lag plus a margin. */
-  readonly firstRetryDelayMilliseconds?: number;
+  /** Waits before the first re-checks; the payment usually appears in the bill within seconds. */
+  readonly burstDelaysMilliseconds?: readonly number[];
   readonly retryIntervalMilliseconds: number;
-  /** Fast re-checks before backing off; confirmation continues afterwards. */
+  /** Re-checks at the retry interval after the burst; confirmation continues afterwards. */
   readonly maximumRetries: number;
   /** True once the order no longer needs collection (paid, closed or expired). */
   readonly settled: () => boolean;
 }
 
+/** Quick re-checks after a customer check: payments normally reach the bill within seconds. */
+export const CHECKOUT_BURST_DELAYS_MILLISECONDS = Object.freeze([1_000, 2_000, 3_000]);
+/** A returning customer may cut a longer wait short at most this often per order. */
+export const CHECKOUT_NUDGE_SPACING_MILLISECONDS = 5_000;
 /** Concurrent orders tracked; on demand an entry can stay active until its order ends. */
 export const CHECKOUT_VERIFICATION_CAPACITY = 1024;
 const SLOW_RETRY_DELAYS_MILLISECONDS = [30_000, 60_000] as const;
 // Bounds an unexpected settle predicate; order lifetimes end well before this.
 const MAXIMUM_CHECKS = 240;
 
-/** Wait before re-check `attempt` (1-based). */
+/** Wait before re-check `attempt` (1-based, counted from the latest burst start). */
 export function checkoutRetryDelay(policy: CheckoutRetryPolicy, attempt: number): number {
+  const burst = policy.burstDelaysMilliseconds ?? [];
+  if (attempt <= burst.length) return burst[attempt - 1]!;
   const fast = Math.max(0, Math.min(10, Math.floor(policy.maximumRetries)));
-  if (attempt === 1 && fast > 0 && policy.firstRetryDelayMilliseconds !== undefined) {
-    return Math.min(policy.retryIntervalMilliseconds, policy.firstRetryDelayMilliseconds);
-  }
-  if (attempt <= fast) return policy.retryIntervalMilliseconds;
-  const slow = SLOW_RETRY_DELAYS_MILLISECONDS[Math.min(attempt - fast - 1, SLOW_RETRY_DELAYS_MILLISECONDS.length - 1)]!;
+  const step = attempt - burst.length;
+  if (step <= fast) return policy.retryIntervalMilliseconds;
+  const slow = SLOW_RETRY_DELAYS_MILLISECONDS[Math.min(step - fast - 1, SLOW_RETRY_DELAYS_MILLISECONDS.length - 1)]!;
   return Math.max(policy.retryIntervalMilliseconds, slow);
 }
 
@@ -86,8 +96,10 @@ export class CheckoutVerifier {
       existing &&
       (existing.finishedAt === null ||
         this.clock() - Date.parse(existing.value.requested_at) < 5000)
-    )
+    ) {
+      this.#nudge(existing);
       return this.get(orderId)!;
+    }
     for (const [id, entry] of this.#entries)
       if (entry.finishedAt !== null && this.clock() - entry.finishedAt > 300000)
         this.#entries.delete(id);
@@ -116,43 +128,79 @@ export class CheckoutVerifier {
       scheduler,
       finishedAt: null,
       retryAt: null,
+      wake: null,
+      restartBurst: false,
+      lastNudgeAt: this.clock(),
     };
     this.#entries.set(orderId, entry);
     void this.#run(entry, reconcile, stillCurrent, retry);
     return this.get(orderId)!;
   }
+  /**
+   * A repeated request while confirming means the customer is back and waiting:
+   * cut a longer wait short and restart the quick burst. Bounded per order; the
+   * scheduler still spaces provider requests and honours cooldowns.
+   */
+  #nudge(entry: Entry): void {
+    const now = this.clock();
+    if (entry.finishedAt !== null) return;
+    if (now - entry.lastNudgeAt < CHECKOUT_NUDGE_SPACING_MILLISECONDS) return;
+    entry.lastNudgeAt = now;
+    // During a check, the burst restarts after it.
+    entry.restartBurst = true;
+    if (entry.wake !== null && entry.retryAt !== null &&
+      entry.retryAt - now > CHECKOUT_BURST_DELAYS_MILLISECONDS[0]!) entry.wake();
+  }
+
   async #run(
     entry: Entry,
     reconcile: () => Promise<void>,
     stillCurrent: () => boolean,
     retry?: CheckoutRetryPolicy,
   ): Promise<void> {
-    const requestedAt = this.clock();
     try {
+      let step = 0;
       for (let attempt = 1; ; attempt++) {
         await this.#checkOnce(entry, reconcile, stillCurrent);
         // Without a policy (scheduled mode) the periodic scanner keeps collecting.
         if (!retry || retry.settled() || attempt >= MAXIMUM_CHECKS) break;
         // Not received yet: the payment may not be in the bill yet. Keep
         // confirming so a customer who already paid never has to ask again.
-        // The first re-check is timed from the click, not from when the first check finished.
-        const delay = attempt === 1 && retry.firstRetryDelayMilliseconds !== undefined
-          ? Math.max(0, requestedAt + checkoutRetryDelay(retry, attempt) - this.clock())
-          : checkoutRetryDelay(retry, attempt);
+        if (entry.restartBurst) {
+          entry.restartBurst = false;
+          step = 0;
+        }
+        step += 1;
+        const delay = checkoutRetryDelay(retry, step);
         entry.value.state = "WAITING";
         entry.retryAt = this.clock() + delay;
-        await this.sleep(delay);
+        await this.#wait(entry, delay);
         entry.retryAt = null;
         if (!stillCurrent()) throw new Error("runtime changed");
         if (retry.settled()) break;
+        if (entry.restartBurst) {
+          // Woken by the customer's return: this check starts a new burst.
+          entry.restartBurst = false;
+          step = 0;
+        }
       }
       entry.value.state = "COMPLETED";
     } catch {
       entry.value.state = "FAILED";
     } finally {
       entry.retryAt = null;
+      entry.wake = null;
       entry.finishedAt = this.clock();
       entry.value.retry_after_seconds = 0;
+    }
+  }
+
+  async #wait(entry: Entry, delay: number): Promise<void> {
+    const woken = new Promise<void>((resolve) => { entry.wake = resolve; });
+    try {
+      await Promise.race([this.sleep(delay), woken]);
+    } finally {
+      entry.wake = null;
     }
   }
 

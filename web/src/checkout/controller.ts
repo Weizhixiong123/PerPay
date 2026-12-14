@@ -19,6 +19,8 @@ export interface CheckoutSnapshot {
   retryAt: number;
   qrAvailable: boolean;
 }
+/** Away at least this long before a return counts as coming back from paying. */
+export const RETURN_CHECK_MINIMUM_HIDDEN = 2000;
 export function retryDelay(
   value: string | null,
   fallback: number,
@@ -58,6 +60,9 @@ export function createCheckoutController(initial: CheckoutInitial) {
     active: AbortController | undefined;
   let manualDeadline = 0;
   let manualTracking = false;
+  // When the page went to the background; a customer returning from the
+  // payment app is checked at once instead of waiting for a click.
+  let hiddenAt = 0;
   let timer: ReturnType<typeof setTimeout> | undefined,
     tickTimer: ReturnType<typeof setInterval> | undefined;
   let anchor = 0,
@@ -72,9 +77,15 @@ export function createCheckoutController(initial: CheckoutInitial) {
     clearTimeout(timer);
     timer = undefined;
   };
+  const verifying = () =>
+    ["WAITING", "SCANNING", "RECONCILING"].includes(
+      state.order?.verification?.state ?? "",
+    );
   const interval = () =>
     state.visual === "UNPAID"
-      ? 2500
+      ? verifying()
+        ? 1000
+        : 2500
       : ["CONFIRMED", "DISPUTED", "EXPIRED", "CLOSED"].includes(state.visual)
         ? 30000
         : ["UNAVAILABLE", "RATE_LIMITED"].includes(state.visual)
@@ -121,14 +132,18 @@ export function createCheckoutController(initial: CheckoutInitial) {
   function visibility() {
     if (!alive) return;
     if (document.hidden) {
+      hiddenAt = mono();
       abort();
       clearInterval(tickTimer);
       emit({ unavailable: true });
     } else {
+      const returned =
+        hiddenAt > 0 && mono() - hiddenAt >= RETURN_CHECK_MINIMUM_HIDDEN;
+      hiddenAt = 0;
       updateClock();
       clearInterval(tickTimer);
       tickTimer = setInterval(updateClock, 1000);
-      if (interval() !== null) void refresh();
+      if (interval() !== null) void refresh(false, returned);
     }
   }
   function offline() {
@@ -146,6 +161,7 @@ export function createCheckoutController(initial: CheckoutInitial) {
     if (interval() !== null) void refresh();
   }
   function hide() {
+    hiddenAt = mono();
     emit({ initialized: false });
     alive = false;
     abort();
@@ -171,9 +187,13 @@ export function createCheckoutController(initial: CheckoutInitial) {
     window.removeEventListener("pagehide", hide);
     window.removeEventListener("pageshow", show);
   }
-  async function refresh(manual = false) {
+  /**
+   * `returned`: the customer came back after leaving the page (usually from
+   * the payment app), so ask for a payment check without a spinner.
+   */
+  async function refresh(manual = false, returned = false) {
     // An explicit click may replace a background read, but never duplicate a submitted check.
-    if (manual && active && !state.busy) abort();
+    if ((manual || returned) && active && !state.busy) abort();
     if (
       !alive ||
       active ||
@@ -188,7 +208,7 @@ export function createCheckoutController(initial: CheckoutInitial) {
       return;
     }
     const checking =
-      manual &&
+      (manual || returned) &&
       !initial.demoMode &&
       state.order?.checkout.status === "OPEN" &&
       state.order.payment.status === "UNPAID" &&

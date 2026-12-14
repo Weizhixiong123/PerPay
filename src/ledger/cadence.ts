@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../database/database.ts";
+import { ON_DEMAND_SAFETY_LAG_MILLISECONDS } from "./service.ts";
 
 const ON_DEMAND_DEADLINE_MARGIN_MILLISECONDS = 2_000;
 const ON_DEMAND_DEADLINE_LOOKBACK_MILLISECONDS = 24 * 60 * 60 * 1_000;
@@ -53,8 +54,8 @@ export class LedgerScanCadencePolicy {
   /**
    * Next on-demand background scan after `coveredFrom` (the start of the last
    * scan that reached the safe tail), or null when nothing is pending:
-   * - while an unpaid order is open, poll at the normal interval, so a customer
-   *   who pays without pressing the button is still confirmed;
+   * - while an unpaid order is open, poll at the active interval, so a customer
+   *   who pays without pressing the button is still confirmed within seconds;
    * - after each unpaid order ends (E), once its tail is visible
    *   (E + lag + 2s: a scan at T covers T - lag in whole seconds), and again
    *   ten minutes later for payments that reach the bill late.
@@ -62,7 +63,7 @@ export class LedgerScanCadencePolicy {
   nextOnDemandDeadline(coveredFrom: number | null): number | null {
     const now = this.#clock();
     if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("ledger cadence clock is invalid");
-    const offset = this.#safetyLagMilliseconds + ON_DEMAND_DEADLINE_MARGIN_MILLISECONDS;
+    const offset = Math.min(this.#safetyLagMilliseconds, ON_DEMAND_SAFETY_LAG_MILLISECONDS) + ON_DEMAND_DEADLINE_MARGIN_MILLISECONDS;
     const after = Math.max(coveredFrom ?? 0, now - ON_DEMAND_DEADLINE_LOOKBACK_MILLISECONDS);
     return this.#database.read((connection) => {
       const row = connection.prepare(
@@ -91,7 +92,7 @@ export class LedgerScanCadencePolicy {
         candidates.push(dueAt);
       }
       if (Number(row?.open_orders ?? 0) === 1) {
-        candidates.push(Math.max(coveredFrom ?? now, now - this.#normalIntervalMilliseconds) + this.#normalIntervalMilliseconds);
+        candidates.push(Math.max(coveredFrom ?? now, now - this.#activeIntervalMilliseconds) + this.#activeIntervalMilliseconds);
       }
       return candidates.length ? Math.min(...candidates) : null;
     });

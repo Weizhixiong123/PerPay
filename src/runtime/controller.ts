@@ -2,7 +2,7 @@ import type { EpayStore } from "../epay/store.ts";
 import { SiteWebhookProcessor } from "../notifications/site-processor.ts";
 import type { AlipayAccountSnapshot } from "../alipay-accounts/model.ts";
 import type { SiteStore } from "../sites/store.ts";
-import { CheckoutVerifier } from "./checkout-verification.ts";
+import { CHECKOUT_BURST_DELAYS_MILLISECONDS, CheckoutVerifier } from "./checkout-verification.ts";
 import { LedgerManualScanner } from "./ledger-manual-scan.ts";
 import type { LedgerManualScanRequest, LedgerManualScanStatus, LedgerManualScanUnavailableReason } from "../shared/ledger-manual-scan.ts";
 import { ledgerScanGate } from "../ledger/scan-gate.ts";
@@ -19,7 +19,6 @@ import {
   normalLedgerOverlapMilliseconds,
   isUnchangedLedgerScan,
   parseOccurredAt,
-  CHECKOUT_SAFETY_LAG_MILLISECONDS,
   type LedgerSchedulerHealth,
   type LedgerStore,
 } from "../ledger/index.ts";
@@ -385,9 +384,9 @@ export class RuntimeController {
     const provider = worker ? worker.account.provider : this.#snapshot?.provider;
     // On demand, confirm until the payment is collected or the order ends.
     const retry = scheduler.onDemand && provider ? {
-      // A customer check reads up to its short safety lag; re-check as soon as the click is covered.
-      // The scheduler's minimum interval still spaces the requests.
-      firstRetryDelayMilliseconds: Math.min(provider.safetyLagMilliseconds, CHECKOUT_SAFETY_LAG_MILLISECONDS) + 1_000,
+      // Quick re-checks cover the seconds a payment takes to reach the bill;
+      // the scheduler still spaces provider requests and honours cooldowns.
+      burstDelaysMilliseconds: CHECKOUT_BURST_DELAYS_MILLISECONDS,
       retryIntervalMilliseconds: provider.checkoutRetryIntervalMilliseconds ?? 15_000,
       maximumRetries: provider.checkoutMaxRetries ?? 3,
       settled: () => {

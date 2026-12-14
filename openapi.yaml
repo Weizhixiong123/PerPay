@@ -12003,15 +12003,17 @@ components:
           enum: [scheduled, on_demand]
           description: >-
             scheduled polls the Alipay bill on the normal/active intervals. on_demand never scans without
-            orders: it scans at startup, at the normal interval while unpaid orders are open, when a customer
-            or merchant requests a payment check (confirming until the order is paid or ends), and twice after
-            each unpaid order ends (once its tail is visible, and ten minutes later). Idle accounts keep
+            orders: it scans at startup, at the active interval while unpaid orders are open, when a customer
+            returns to the checkout page or a customer or merchant requests a payment check (quick re-checks
+            after 1, 2 and 3 seconds, then confirming until the order is paid or ends), and twice after
+            each unpaid order ends (once its tail is visible, and ten minutes later). On-demand scans read up to
+            one second ago; later scans re-read the overlap. Idle accounts keep
             accepting orders. Always returned; omitted updates preserve the saved value.
         checkout_retry_interval_seconds:
           type: integer
           minimum: 5
           maximum: 300
-          description: On-demand mode only. Interval of the fast re-checks after a payment check; the first waits only for the safety lag plus two seconds. Omitted updates preserve the saved value.
+          description: On-demand mode only. Interval of the re-checks that follow the quick 1, 2 and 3 second re-checks after a payment check. Omitted updates preserve the saved value.
         checkout_max_retries:
           type: integer
           minimum: 0

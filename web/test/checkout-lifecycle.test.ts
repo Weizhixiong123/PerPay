@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createCheckoutController,
   retryDelay,
+  RETURN_CHECK_MINIMUM_HIDDEN,
 } from "../src/checkout/controller";
 import { CheckoutApp } from "../src/checkout/CheckoutApp";
 import {
@@ -576,6 +577,39 @@ describe("checkout controller", () => {
     expect(fetch).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it("asks for a payment check without a spinner when the customer returns from paying", async () => {
+    const fetch = vi.fn(async (_url: URL, _init?: RequestInit) => response());
+    vi.stubGlobal("fetch", fetch);
+    const view = controller();
+    await vi.advanceTimersByTimeAsync(1500);
+    fetch.mockClear();
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(RETURN_CHECK_MINIMUM_HIDDEN);
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toMatch(/\/checkouts\/pct1_test\/check$/);
+    expect(init?.method).toBe("POST");
+    expect(view.getSnapshot()).toMatchObject({ busy: false, feedback: "" });
+  });
+  it("only refreshes the order after a brief switch away", async () => {
+    const fetch = vi.fn(async (_url: URL, _init?: RequestInit) => response());
+    vi.stubGlobal("fetch", fetch);
+    controller();
+    await vi.advanceTimersByTimeAsync(1500);
+    fetch.mockClear();
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(RETURN_CHECK_MINIMUM_HIDDEN - 500);
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0]![1]?.method).toBe("GET");
   });
   it.each(["manual", "visibility", "online", "bfcache"] as const)(
     "keeps a 503 Retry-After deadline across %s refreshes",
